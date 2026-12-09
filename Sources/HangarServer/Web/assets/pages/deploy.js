@@ -49,6 +49,9 @@ export function openDeploySheet(app) {
   let repository = null; // RepositoryBranches: every branch, the default first
   let refTyped = false; // the user picked the ref: the workflow's branch no longer replaces it
   let chosenWorkflow = null; // the workflow the user picked: it stays picked at another branch that has it
+  // The Mac the user picked ('' = Automatic). Kept here, not only in the radios: they are redrawn with Automatic
+  // alone while a new branch or workflow is checked, and the pin must survive that, or the build runs unpinned.
+  let chosenMachine = '';
 
   // MARK: Fields
 
@@ -335,8 +338,10 @@ export function openDeploySheet(app) {
     update();
   }
 
+  /** The picked Mac while the check lists it; '' (Automatic) otherwise. */
   function selectedMachineID() {
-    return whereOptions.querySelector('input:checked')?.value ?? '';
+    if (!chosenMachine || !check) return '';
+    return check.machines.some((machine) => machine.id === chosenMachine) ? chosenMachine : '';
   }
 
   /** "rurzobuk-max (busy, no visionOS simulator) and rurzomac-mini (busy)": each Mac once, its reasons merged. */
@@ -391,8 +396,9 @@ export function openDeploySheet(app) {
 
   function renderWhere() {
     const previous = selectedMachineID();
+    const pick = (value) => { chosenMachine = value; update(); };
     const option = (value, title, detail, dot) => h('label', { class: 'where-option' },
-      h('input', { type: 'radio', name: 'deploy-where', value, checked: value === previous, class: 'where-radio', onChange: () => update() }),
+      h('input', { type: 'radio', name: 'deploy-where', value, checked: value === previous, class: 'where-radio', onChange: () => pick(value) }),
       // The title sits 12 px from the radio, as in the wizard; the online dot follows the Mac's name.
       h('span', { class: 'where-text' },
         h('span', { class: 'where-title' }, title, dot ? h('span', { class: ['online-dot', dot], 'aria-hidden': 'true' }) : null),

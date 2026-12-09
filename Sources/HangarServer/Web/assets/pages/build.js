@@ -195,6 +195,10 @@ export async function buildPage(params, context) {
         () => (start ? `Started ${relativeTime(start)}` : `Created ${relativeTime(created)}`)),
       start
         ? live(h('span', { class: 'build-meta-item build-duration' }), () => buildDuration(build))
+        : null,
+      // Picked in the Deploy sheet: every job of the build runs on that Mac.
+      build.pinnedMachineID
+        ? h('span', { class: 'build-meta-item' }, `Only on ${machines.get(build.pinnedMachineID)?.name ?? 'the picked Mac'}`)
         : null);
     replaceChildren(actions, isTerminal(build.status)
       ? null
