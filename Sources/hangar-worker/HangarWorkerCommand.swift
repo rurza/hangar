@@ -83,7 +83,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
                 doctor: HangarWorker.Doctor(
                     runner: runner, locator: locator, dataDirectory: work, vm: vmDoctor,
                     diskUsage: { sweeper.usage }),
-                jobRunner: jobRunner, sweeper: sweeper)
+                jobRunner: jobRunner, sweeper: sweeper, keychain: LoginKeychainIdentities())
             logger.info("worker started", metadata: [
                 "server": "\(configuration.serverURL)", "version": "\(JobRunner.workerVersion)", "work": "\(work)",
                 "builds": "\(configuration.vm == nil ? "local" : "vm")",

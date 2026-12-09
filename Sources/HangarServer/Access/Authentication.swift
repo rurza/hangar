@@ -104,6 +104,8 @@ enum APITokenPolicy {
         // Never: secrets, this Mac, machines, access and the tokens themselves.
         if first == "setup" && parts.count > 1 { return nil }
         if first == "access" { return nil }
+        // The server Mac's keychain: which certificates the owner has, and exporting one.
+        if first == "signing" && parts.count > 1 && parts[1] == "keychain" { return nil }
         if first == "api-tokens" { return method == .get && parts == ["api-tokens", "current"] ? .read : nil }
         if method == .get || method == .head { return .read }
         switch (method, parts.count, first) {

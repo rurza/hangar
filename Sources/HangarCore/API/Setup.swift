@@ -22,12 +22,15 @@ public struct SetupStatus: Codable, Equatable, Sendable {
     /// The server's MagicDNS name ("mini.tail1234.ts.net"), which every Mac on the tailnet can reach; nil when it is
     /// not known. The Add Mac sheet names the server by it when the page is open on localhost.
     public var tailnetName: String?
+    /// The server's Mac: its chip, its disk and the build mode "Use This Mac" suggests. Nil for a remote viewer.
+    public var localMac: LocalMacFacts?
 
     public init(
         appStoreConnect: ASCKeyStatus?, github: GitHubStatus?, machines: Int, apps: Int, localWorker: Bool,
         localHostName: String? = nil, workerInstallAvailable: Bool = false, viewerIsLocal: Bool = false,
-        installedWorker: InstalledWorker? = nil, tailnetName: String? = nil
+        installedWorker: InstalledWorker? = nil, tailnetName: String? = nil, localMac: LocalMacFacts? = nil
     ) {
+        self.localMac = localMac
         self.tailnetName = tailnetName
         self.appStoreConnect = appStoreConnect
         self.github = github
@@ -171,4 +174,57 @@ public struct LocalWorkerInstall: Codable, Equatable, Sendable {
         self.machine = machine
         self.message = message
     }
+}
+
+/// How a Mac's worker builds: in a fresh macOS VM per job, or directly on the Mac as its user.
+public enum WorkerBuildMode: String, Codable, Equatable, Sendable {
+    case vm
+    case local
+
+    /// VM builds need room for the images (a 26 GB macOS image, an Xcode image and a saved state per slot) plus a
+    /// job's growth and a floor: about 63 GB on a 2-slot Mac. Below `minimumFreeGBForVM` free, or on a disk smaller
+    /// than `minimumCapacityGBForVM`, local builds are suggested: the VMs would crowd out everything else.
+    public static let minimumFreeGBForVM = 100.0
+    public static let minimumCapacityGBForVM = 300.0
+
+    /// The mode "Use This Mac for Builds" suggests for a Mac, with the reason shown beside it.
+    public static func recommended(appleSilicon: Bool, freeDiskGB: Double?, diskCapacityGB: Double?) -> (WorkerBuildMode, String) {
+        guard appleSilicon else { return (.local, "This Mac has an Intel chip, which cannot run macOS VMs.") }
+        if let capacity = diskCapacityGB, capacity < minimumCapacityGBForVM {
+            return (.local, "This Mac’s disk holds \(Int(capacity.rounded())) GB; VM images would take a large share of it.")
+        }
+        if let free = freeDiskGB, free < minimumFreeGBForVM {
+            return (.local, "\(Int(free.rounded())) GB is free; VM builds need about 65 GB, and more with time.")
+        }
+        return (.vm, "Each build runs in a fresh macOS VM that cannot read your files or Hangar’s data.")
+    }
+}
+
+/// The server's own Mac, as "Use This Mac for Builds" needs to know it: whether it can run VMs and how much room
+/// its disk has, and from those the build mode it suggests.
+public struct LocalMacFacts: Codable, Equatable, Sendable {
+    public var appleSilicon: Bool
+    /// Free space on the home directory's volume (space for important use), in GB; nil when it cannot be read.
+    public var freeDiskGB: Double?
+    /// That volume's size, in GB; nil when it cannot be read.
+    public var diskCapacityGB: Double?
+    public var recommendedBuildMode: WorkerBuildMode
+    /// Why that mode, in one sentence for the setup page.
+    public var recommendationReason: String
+
+    public init(appleSilicon: Bool, freeDiskGB: Double?, diskCapacityGB: Double?) {
+        self.appleSilicon = appleSilicon
+        self.freeDiskGB = freeDiskGB
+        self.diskCapacityGB = diskCapacityGB
+        (recommendedBuildMode, recommendationReason) = WorkerBuildMode.recommended(
+            appleSilicon: appleSilicon, freeDiskGB: freeDiskGB, diskCapacityGB: diskCapacityGB)
+    }
+}
+
+/// `POST /setup/local-worker`: how the server's Mac should build. Without a mode (or a body) the install script
+/// picks its default: VM builds on Apple silicon, enrolled paused until `vm setup`.
+public struct LocalWorkerInstallRequest: Codable, Equatable, Sendable {
+    public var buildMode: WorkerBuildMode?
+
+    public init(buildMode: WorkerBuildMode? = nil) { self.buildMode = buildMode }
 }

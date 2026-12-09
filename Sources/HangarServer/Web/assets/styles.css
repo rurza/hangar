@@ -2023,3 +2023,10 @@ li + li > .artifact-link::before {
 .variable-group-header > .row-actions { flex-shrink: 0; }
 .variable-group-name { font: var(--headline); letter-spacing: -0.41px; overflow-wrap: anywhere; }
 .variable-group-uses { font: var(--footnote); }
+
+/* Use This Mac: the two build modes, the suggested one first. */
+.build-mode-choice + .build-mode-choice { margin-top: 12px; }
+
+/* Settings › Signing: certificates found in the server Mac's keychain. */
+.keychain-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 8px; }
+.keychain-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }

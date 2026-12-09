@@ -55,4 +55,48 @@ private typealias H = CLIHarness
         #expect(result.requests.first?.httpMethod == "DELETE")
         #expect(result.out.contains("not revoked"))
     }
+
+    static let identities = [
+        KeychainIdentity(sha1: "38BF7BAD545F1A19D7F94D220A2BEF4869C6E747", name: "Apple Development: Jane Doe (RF5D7S3VFD)",
+                         teamID: "YL78V8PY6H", expiresAt: H.t0.addingTimeInterval(200 * 86_400)),
+        KeychainIdentity(sha1: "9C1E00AA11BB22CC33DD44EE55FF667788990011", name: "Apple Development: Jane Doe (3XJK9Q34L2)",
+                         teamID: "UW59D26V9C", expiresAt: H.t0.addingTimeInterval(60 * 86_400)),
+    ]
+
+    /// One identity is taken as it is; among several, --identity picks by SHA-1 start, team or name, and anything
+    /// else lists them all.
+    @Test func keychainChoosesOneIdentityOrListsThem() throws {
+        let utc = TimeZone(identifier: "UTC")!
+        let only = try Signing.Import.choose(nil, from: [Self.identities[0]], timeZone: utc)
+        #expect(only.teamID == "YL78V8PY6H")
+        #expect(try Signing.Import.choose("38bf7b", from: Self.identities, timeZone: utc).teamID == "YL78V8PY6H")
+        #expect(try Signing.Import.choose("UW59D26V9C", from: Self.identities, timeZone: utc).teamID == "UW59D26V9C")
+        #expect(try Signing.Import.choose("3XJK", from: Self.identities, timeZone: utc).teamID == "UW59D26V9C")
+        #expect(throws: CLIError.self) { try Signing.Import.choose(nil, from: Self.identities, timeZone: utc) }
+        #expect(throws: CLIError.self) { try Signing.Import.choose("nothing", from: Self.identities, timeZone: utc) }
+        #expect(throws: CLIError.self) { try Signing.Import.choose(nil, from: [], timeZone: utc) }
+    }
+
+    @Test func keychainAndAFileAreExclusive() async throws {
+        let both = await H(responses: []).run(["signing", "import", "id.p12", "--keychain"])
+        #expect(both.exitCode != 0)
+        #expect(both.requests.isEmpty)
+        let neither = await H(responses: []).run(["signing", "import"])
+        #expect(neither.exitCode != 0)
+    }
+
+    /// On a terminal the password is asked for by name and ends at Return; stdin is not read to its end.
+    @Test func importAsksForThePasswordOnATerminal() async throws {
+        var harness = H(responses: [try H.json(Self.status)])
+        harness.terminalLine = "typed"
+        harness.stdin = "never read"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("hangar-dev.p12")
+        try Data([1, 2, 3]).write(to: file)
+        let result = await harness.run(["signing", "import", file.path])
+        #expect(result.exitCode == 0)
+        #expect(result.err.contains("Password for hangar-dev.p12: "))
+        #expect(try result.bodies(ImportSigningIdentityRequest.self).map(\.password) == ["typed"])
+    }
 }

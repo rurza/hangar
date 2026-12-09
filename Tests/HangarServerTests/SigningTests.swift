@@ -118,12 +118,15 @@ private func makeP12(commonName: String = "Apple Development: Jane Doe (ABCDE123
         let asc: FakeCertificateASC
         let now: ManualNow
 
-        init(teamKey: Bool = true) async throws {
+        init(teamKey: Bool = true, keychain: FakeKeychain = FakeKeychain(), local: Bool = true) async throws {
             let asc = try await FakeCertificateASC()
             let now = ManualNow(Date())
             self.asc = asc
             self.now = now
-            fixture = try APIFixture(appStoreConnectFactory: { _ in asc }, now: { now() })
+            var setup = APIFixture.inertSetup(TestScratch.directory("signing-setup"))
+            setup.keychain = keychain
+            setup.isLocalPeer = { _ in local }
+            fixture = try APIFixture(appStoreConnectFactory: { _ in asc }, now: { now() }, setup: setup)
             try fixture.storeASCKey(
                 keyID: "KEY123", issuerID: teamKey ? "issuer-uuid" : nil, privateKey: "-----BEGIN PRIVATE KEY-----\n")
         }
@@ -144,6 +147,171 @@ private func makeP12(commonName: String = "Apple Development: Jane Doe (ABCDE123
                 body: try body(ImportSigningIdentityRequest(p12: p12, password: password))
             ) { response in (response.status, Data(response.body.readableBytesView)) }
         }
+    }
+
+    private static func keychainImport(_ client: some TestClientProtocol, sha1: String) async throws -> (HTTPResponse.Status, Data) {
+        try await client.execute(
+            uri: "/api/v1/signing/keychain/import", method: .post, headers: jsonHeaders,
+            body: try body(ImportKeychainIdentityRequest(sha1: sha1))
+        ) { response in (response.status, Data(response.body.readableBytesView)) }
+    }
+
+    /// The server Mac's keychain: listed and exported only for a viewer on that Mac, imported like a .p12, and not
+    /// exported at all once Hangar has a certificate (macOS would ask about the key for nothing).
+    @Test func importsAnIdentityFromTheServerMacsKeychain() async throws {
+        let keychain = FakeKeychain()
+        let p12 = try await makeP12(password: "fake-keychain")
+        keychain.add(KeychainIdentity(sha1: "AB12CD", name: "Apple Development: Jane Doe (ABCDE12345)", teamID: "TEAM123456",
+                                      expiresAt: Date().addingTimeInterval(86_400 * 300)), p12: p12, password: "fake-keychain")
+        let setup = try await Setup(keychain: keychain)
+        try await setup.fixture.test { client throws in
+            let listed = try await client.execute(uri: "/api/v1/signing/keychain", method: .get) {
+                try decode([KeychainIdentity].self, $0)
+            }
+            #expect(listed.map(\.sha1) == ["AB12CD"])
+            let (missing, missingBody) = try await Self.keychainImport(client, sha1: "FFFFFF")
+            #expect(missing == .notFound)
+            #expect(Self.code(missingBody) == "not_found")
+
+            let (status, data) = try await Self.keychainImport(client, sha1: "AB12CD")
+            #expect(status == .created)
+            let imported = try JSONCoding.decoder.decode(SigningStatus.self, from: data)
+            #expect(imported.identity?.origin == .imported)
+            #expect(imported.identity?.teamID == "TEAM123456")
+
+            let exports = keychain.exports
+            let (again, againBody) = try await Self.keychainImport(client, sha1: "AB12CD")
+            #expect(again == .conflict)
+            #expect(Self.code(againBody) == "signing_identity_exists")
+            #expect(keychain.exports == exports, "no export once Hangar has a certificate")
+        }
+        #expect(setup.asc.created.isEmpty)
+    }
+
+    /// Another Mac's keychain: its worker reports the certificate, the owner picks it, the next heartbeat hands the
+    /// export to that worker (and to no other), and its upload becomes the server's certificate.
+    @Test func importsAnIdentityFromAnotherMacsKeychainThroughItsWorker() async throws {
+        let setup = try await Setup(local: false)
+        let server = setup.fixture.server
+        let (laptop, laptopToken) = try server.createMachine(name: "laptop", maxConcurrentJobs: 1)
+        let (_, otherToken) = try server.createMachine(name: "other", maxConcurrentJobs: 1)
+        let p12 = try await makeP12(password: "one-time")
+        let identity = KeychainIdentity(
+            sha1: "AB12CD34", name: "Apple Development: Jane Doe (ABCDE12345)", teamID: "TEAM123456",
+            expiresAt: Date().addingTimeInterval(86_400 * 300))
+        let report = MachineReport(
+            macOSVersion: "27.2", xcodes: [], chip: "Apple M3 Max", performanceCores: 12, memoryGB: 48, freeDiskGB: 200,
+            onACPower: true, tools: [:], canSignWithoutPrompt: false, runningJobIDs: [], developmentIdentities: [identity])
+        try await setup.fixture.test { client throws in
+            func heartbeat(_ token: String) async throws -> KeychainExportRequest? {
+                try await client.execute(
+                    uri: "/api/v1/worker/heartbeat", method: .post, headers: Self.workerAuth(token),
+                    body: try body(HeartbeatRequest(report: report))
+                ) { try decode(HeartbeatResponse.self, $0).keychainExport }
+            }
+            #expect(try await heartbeat(laptopToken) == nil)
+            // Not a certificate the laptop reports.
+            let (unknown, _) = try await client.execute(
+                uri: "/api/v1/signing/keychain/import", method: .post, headers: jsonHeaders,
+                body: try body(ImportKeychainIdentityRequest(sha1: "FFFF", machineID: laptop.id))
+            ) { ($0.status, ()) }
+            #expect(unknown == .notFound)
+
+            let started = try await client.execute(
+                uri: "/api/v1/signing/keychain/import", method: .post, headers: jsonHeaders,
+                body: try body(ImportKeychainIdentityRequest(sha1: "ab12cd34", machineID: laptop.id))
+            ) { response throws in
+                #expect(response.status == .accepted)
+                return try decode(KeychainImport.self, response)
+            }
+            #expect(started.state == .waiting)
+            #expect(try await heartbeat(otherToken) == nil)
+            let handed = try #require(try await heartbeat(laptopToken))
+            #expect(handed == KeychainExportRequest(id: started.id, sha1: "AB12CD34"))
+            #expect(try await heartbeat(laptopToken) == nil, "handed out once")
+
+            // Another machine cannot answer it.
+            try await client.execute(
+                uri: "/api/v1/worker/keychain-exports/\(started.id.uuidString)", method: .post, headers: Self.workerAuth(otherToken),
+                body: try body(KeychainExportUpload(p12: p12, password: "one-time"))
+            ) { #expect($0.status == .notFound) }
+            try await client.execute(
+                uri: "/api/v1/worker/keychain-exports/\(started.id.uuidString)", method: .post, headers: Self.workerAuth(laptopToken),
+                body: try body(KeychainExportUpload(p12: p12, password: "one-time"))
+            ) { #expect($0.status == .noContent) }
+
+            let finished = try await client.execute(uri: "/api/v1/signing/keychain/imports/\(started.id.uuidString)", method: .get) {
+                try decode(KeychainImport.self, $0)
+            }
+            #expect(finished.state == .succeeded)
+            #expect(finished.status?.identity?.teamID == "TEAM123456")
+            #expect(try await setup.status(client).identity?.origin == .imported)
+        }
+    }
+
+    @Test func aDeniedExportOnAnotherMacFailsWithItsReason() async throws {
+        let setup = try await Setup(local: false)
+        let server = setup.fixture.server
+        let (laptop, token) = try server.createMachine(name: "laptop", maxConcurrentJobs: 1)
+        let identity = KeychainIdentity(sha1: "AB12CD34", name: "Apple Development: Jane Doe (ABCDE12345)", teamID: nil,
+                                        expiresAt: Date().addingTimeInterval(86_400))
+        try server.machines.updateReport(id: laptop.id, report: MachineReport(
+            macOSVersion: "27.2", xcodes: [], chip: "", performanceCores: 1, memoryGB: 1, freeDiskGB: 1, onACPower: true,
+            tools: [:], canSignWithoutPrompt: false, runningJobIDs: [], developmentIdentities: [identity]), seenAt: Date())
+        let request = server.keychainImports.create(
+            machine: try #require(try server.machines.find(nameOrID: "laptop")), sha1: "AB12CD34", now: Date())
+        _ = server.keychainImports.handOut(to: laptop.id, now: Date())
+        try await setup.fixture.test { client throws in
+            try await client.execute(
+                uri: "/api/v1/worker/keychain-exports/\(request.id.uuidString)", method: .post,
+                headers: [.authorization: "Bearer \(token)", .contentType: "application/json"],
+                body: try body(KeychainExportUpload(error: "The keychain did not allow the export."))
+            ) { #expect($0.status == .noContent) }
+            let finished = try await client.execute(uri: "/api/v1/signing/keychain/imports/\(request.id.uuidString)", method: .get) {
+                try decode(KeychainImport.self, $0)
+            }
+            #expect(finished.state == .failed)
+            #expect(finished.message == "The keychain did not allow the export.")
+        }
+    }
+
+    @Test func anUnansweredRequestExpires() throws {
+        let imports = KeychainImports(timeout: 60)
+        let machine = Machine(id: UUID(), name: "laptop", createdAt: Date())
+        let start = Date()
+        let waiting = imports.create(machine: machine, sha1: "AB", now: start)
+        #expect(imports.create(machine: machine, sha1: "CD", now: start).id == waiting.id, "one open request per Mac")
+        let expired = try #require(imports.find(waiting.id, now: start.addingTimeInterval(61)))
+        #expect(expired.state == .failed)
+        #expect(expired.message?.contains("did not pick up") == true)
+        #expect(imports.handOut(to: machine.id, now: start.addingTimeInterval(62)) == nil)
+    }
+
+    @Test func theKeychainIsOnlyForAViewerOnTheServersMac() async throws {
+        let setup = try await Setup(local: false)
+        try await setup.fixture.test { client throws in
+            let listed = try await client.execute(uri: "/api/v1/signing/keychain", method: .get) { $0.status }
+            #expect(listed == .forbidden)
+            #expect(try await Self.keychainImport(client, sha1: "AB12CD").0 == .forbidden)
+        }
+    }
+
+    @Test func aRefusedExportSaysWhatToDo() async throws {
+        let keychain = FakeKeychain()
+        keychain.add(KeychainIdentity(sha1: "AB12CD", name: "Apple Development: Jane Doe (ABCDE12345)", teamID: nil,
+                                      expiresAt: Date().addingTimeInterval(86_400)), p12: Data(), password: "")
+        keychain.refuse = true
+        let setup = try await Setup(keychain: keychain)
+        try await setup.fixture.test { client throws in
+            let (status, data) = try await Self.keychainImport(client, sha1: "AB12CD")
+            #expect(status == .badRequest)
+            #expect(Self.code(data) == "keychain_export_refused")
+            #expect(try await setup.status(client).identity == nil)
+        }
+    }
+
+    private static func workerAuth(_ token: String) -> HTTPFields {
+        [.authorization: "Bearer \(token)", .contentType: "application/json"]
     }
 
     private static func code(_ data: Data) -> String? { try? JSONCoding.decoder.decode(APIError.self, from: data).code }
@@ -477,5 +645,50 @@ struct SigningEligibilityTests {
             .contains(.noSigningIdentity(problem)))
         #expect(job(.test, problem: problem).signingProblem == nil)
         #expect(Scheduler.ineligibility(of: job(.archive, problem: nil), on: machine(vm: true), minFreeDiskGB: 20).isEmpty)
+    }
+}
+
+/// A keychain of fixed identities, each exported as a given `.p12`; counts exports.
+final class FakeKeychain: KeychainIdentitySource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var identities: [(KeychainIdentity, Data, String)] = []
+    private var exportCount = 0
+    var refuse = false
+
+    var exports: Int { lock.withLock { exportCount } }
+
+    func add(_ identity: KeychainIdentity, p12: Data, password: String) {
+        lock.withLock { identities.append((identity, p12, password)) }
+    }
+
+    func developmentIdentities(now: Date) throws -> [KeychainIdentity] {
+        lock.withLock { identities.map(\.0).filter { $0.expiresAt > now } }
+    }
+
+    /// The stored `.p12` packed again under `password`, as `SecItemExport` packs it under the caller's.
+    func exportP12(sha1: String, password: String) throws -> Data {
+        let entry = try lock.withLock {
+            exportCount += 1
+            if refuse { throw KeychainIdentityError.exportRefused(-128) }
+            guard let entry = identities.first(where: { $0.0.sha1 == sha1 }) else { throw KeychainIdentityError.notFound(sha1) }
+            return entry
+        }
+        let directory = try scratch()
+        let source = directory + "/source.p12", pem = directory + "/both.pem", out = directory + "/out.p12"
+        try entry.1.write(to: URL(fileURLWithPath: source))
+        try Self.openssl(["pkcs12", "-in", source, "-nodes", "-passin", "pass:" + entry.2, "-out", pem])
+        try Self.openssl(["pkcs12", "-export", "-in", pem, "-passout", "pass:" + password, "-out", out])
+        return try Data(contentsOf: URL(fileURLWithPath: out))
+    }
+
+    private static func openssl(_ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw KeychainIdentityError.failed("repack in the fake", 0) }
     }
 }

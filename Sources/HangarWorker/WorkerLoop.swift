@@ -88,12 +88,19 @@ public actor WorkerLoop {
     /// Whether a sweep has run since the server first said what it needs: the first one after start-up cannot
     /// remove an image yet.
     private var sweptWithNeeds = false
+    /// The user's keychain, whose Apple Development identities each heartbeat reports and which the owner may ask to
+    /// export (Settings › Signing); nil reports none and exports nothing.
+    private let keychain: (any KeychainIdentitySource)?
+    /// The export the server asked for that is running (macOS may be asking on this Mac): one at a time.
+    private var exportingKeychainID: UUID?
 
     public init(
         configuration: WorkerConfiguration, connection: any ServerConnection, doctor: Doctor, jobRunner: any JobRunning,
         clock: any Clock<Duration> = ContinuousClock(), temporaryRoot: String? = nil,
-        updater: any WorkerUpdating = LiveWorkerUpdater(), sweeper: DiskSweeper? = nil
+        updater: any WorkerUpdating = LiveWorkerUpdater(), sweeper: DiskSweeper? = nil,
+        keychain: (any KeychainIdentitySource)? = nil
     ) {
+        self.keychain = keychain
         self.sweeper = sweeper
         self.updater = updater
         self.temporaryRoot = temporaryRoot ?? WorkspaceLayout.temporaryRoot(dataDirectory: configuration.resolvedWorkDirectory)
@@ -201,6 +208,35 @@ public actor WorkerLoop {
         }
     }
 
+    // MARK: Keychain export
+
+    /// Exports the identity the owner picked and sends it, off the heartbeat: macOS asks on this Mac to allow the
+    /// export and may wait for an answer. A request handed out again while one runs is the same one, and skipped.
+    private func startKeychainExport(_ request: KeychainExportRequest) {
+        guard let keychain, exportingKeychainID == nil else { return }
+        exportingKeychainID = request.id
+        let connection = connection
+        let logger = logger
+        Task.detached {
+            logger.info("exporting a signing identity the owner asked for", metadata: ["sha1": "\(request.sha1)"])
+            let password = randomP12Password()
+            let upload: KeychainExportUpload
+            do {
+                upload = KeychainExportUpload(p12: try keychain.exportP12(sha1: request.sha1, password: password), password: password)
+            } catch {
+                upload = KeychainExportUpload(error: (error as? KeychainIdentityError)?.description ?? "\(error)")
+            }
+            do {
+                try await connection.keychainExport(id: request.id, upload)
+            } catch {
+                logger.error("could not send the keychain export: \(error)")
+            }
+            await self.keychainExportEnded()
+        }
+    }
+
+    private func keychainExportEnded() { exportingKeychainID = nil }
+
     // MARK: Loops
 
     private func heartbeatLoop() async {
@@ -209,11 +245,13 @@ public actor WorkerLoop {
             do {
                 var report = await doctor.report(runningJobIDs: jobs.runningIDs)
                 report.binarySHA256 = WorkerSelfUpdate.executableSHA256
+                if let keychain { report.developmentIdentities = try? keychain.developmentIdentities(now: Date()) }
                 let response = try await connection.heartbeat(HeartbeatRequest(report: report))
                 backoff.reset()
                 jobs.cancel(response.cancelJobIDs)
                 if let needed = response.xcodesNeeded { xcodesNeeded = needed }
                 if let update = response.workerUpdate { Task { await self.applyUpdate(update) } }
+                if let request = response.keychainExport { startKeychainExport(request) }
                 await sleep(Self.heartbeatInterval)
             } catch {
                 if Task.isCancelled { break }

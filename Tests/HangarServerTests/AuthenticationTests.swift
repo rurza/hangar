@@ -373,6 +373,8 @@ final class Counter: Sendable {
         GET setup/github owner
         GET setup/local-worker owner
         GET signing read
+        GET signing/keychain owner
+        GET signing/keychain/imports/:id owner
         GET variable-groups read
         GET variable-groups/:group read
         GET variable-groups/:group/variables read
@@ -398,6 +400,7 @@ final class Counter: Sendable {
         POST setup/local-worker owner
         POST signing/certificate owner
         POST signing/import owner
+        POST signing/keychain/import owner
         POST variable-groups owner
         PUT access owner
         PUT apps/:id/global-secrets/:name owner

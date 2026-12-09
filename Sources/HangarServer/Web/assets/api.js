@@ -29,9 +29,9 @@ function anySignal(signals) {
   return controller.signal;
 }
 
-async function request(method, path, body, { signal } = {}) {
+async function request(method, path, body, { signal, timeoutMs = TIMEOUT_MS } = {}) {
   const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
   const headers = { Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   try {

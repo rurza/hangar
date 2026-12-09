@@ -42,7 +42,30 @@ extension HangarServerApp {
             return try Response.json(HeartbeatResponse(
                 cancelJobIDs: cancel.sorted { $0.uuidString < $1.uuidString },
                 workerUpdate: workerUpdate(reportedSHA256: input.report.binarySHA256),
-                xcodesNeeded: try builds.xcodesNeeded()))
+                xcodesNeeded: try builds.xcodesNeeded(),
+                keychainExport: keychainImports.handOut(to: machine.id, now: now)))
+        }
+
+        // The answer to a `keychainExport` this machine was handed: the identity, imported as the owner's
+        // `POST /signing/import` would, or why the export failed. Only for a request handed to this machine.
+        worker.post("keychain-exports/:id") { request, context in
+            try context.requireMachineToken()
+            let machine = try context.requireMachine()
+            guard let id = UUID(uuidString: try context.parameters.require("id")),
+                keychainImports.claimable(id, by: machine.id, now: now()) != nil
+            else { throw APIError(code: "not_found", message: "No keychain export is waiting for this machine.") }
+            let upload = try await request.decode(as: KeychainExportUpload.self, context: context)
+            guard let p12 = upload.p12, let password = upload.password else {
+                keychainImports.finish(id, state: .failed, message: upload.error ?? "\(machine.name) sent no identity.")
+                return Response(status: .noContent)
+            }
+            do {
+                let status = try await signing.importIdentity(p12: p12, password: password)
+                keychainImports.finish(id, state: .succeeded, status: status)
+            } catch let error as APIError {
+                keychainImports.finish(id, state: .failed, message: error.message)
+            }
+            return Response(status: .noContent)
         }
 
         worker.get("jobs/next") { request, context in

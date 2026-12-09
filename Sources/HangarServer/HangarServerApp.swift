@@ -66,6 +66,8 @@ public struct HangarServerApp: Sendable {
     let localHostName = LocalHostName()
     /// "Use This Mac for Builds".
     let localWorkerSetup = LocalWorkerSetup()
+    /// Imports from a machine's keychain, asked of its worker at its next heartbeat.
+    let keychainImports = KeychainImports()
     /// The deploy check's warnings about the repository's scripts and App Store Connect.
     let preflight: DeployPreflight
 

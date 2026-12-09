@@ -13,6 +13,13 @@ public protocol ServerConnection: Sendable {
     func log(jobID: UUID, _ batch: LogBatch) async throws
     func uploadArtifact(jobID: UUID, name: String, fileURL: URL) async throws
     func finish(jobID: UUID, _ result: JobResult) async throws
+    /// Answers a `keychainExport` the server handed out (`POST keychain-exports/{id}`).
+    func keychainExport(id: UUID, _ upload: KeychainExportUpload) async throws
+}
+
+extension ServerConnection {
+    /// A connection that cannot answer one (a test double) drops it; the server fails the request after its timeout.
+    public func keychainExport(id: UUID, _ upload: KeychainExportUpload) async throws {}
 }
 
 /// One-job tokens (`POST`/`DELETE jobs/{id}/token`), which a job's VM uses instead of the machine token. Only the
@@ -68,6 +75,10 @@ public struct HTTPServerConnection: ServerConnection, JobTokenIssuing {
     public func heartbeat(_ request: HeartbeatRequest) async throws -> HeartbeatResponse {
         let (data, _) = try await send("POST", "heartbeat", body: request)
         return try JSONCoding.decoder.decode(HeartbeatResponse.self, from: data)
+    }
+
+    public func keychainExport(id: UUID, _ upload: KeychainExportUpload) async throws {
+        _ = try await send("POST", "keychain-exports/\(id.uuidString)", body: upload)
     }
 
     public func nextJob(wait: Int) async throws -> JobAssignment? {

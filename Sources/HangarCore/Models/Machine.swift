@@ -55,14 +55,19 @@ public struct MachineReport: Codable, Equatable, Sendable {
     /// What Hangar's own files take on this Mac, clone-aware; nil until the worker's first disk sweep, and from an
     /// older worker.
     public var diskUsage: HangarDiskUsage?
+    /// The unexpired Apple Development identities in the worker user's keychain, which Settings › Signing offers to
+    /// import (the certificates' public facts only, never a key). Nil from an older worker.
+    public var developmentIdentities: [KeychainIdentity]?
 
     public init(
         macOSVersion: String, xcodes: [InstalledXcode], chip: String, performanceCores: Int,
         memoryGB: Int, freeDiskGB: Double, onACPower: Bool, tools: [String: String],
         canSignWithoutPrompt: Bool, runningJobIDs: [UUID], signingIdentities: [String] = [],
         xcodeAccountSignedIn: Bool? = nil, simulatorRuntimes: [String] = [], capabilities: [String] = [],
-        binarySHA256: String? = nil, runningUser: String? = nil, vm: VMReport? = nil, diskUsage: HangarDiskUsage? = nil
+        binarySHA256: String? = nil, runningUser: String? = nil, vm: VMReport? = nil, diskUsage: HangarDiskUsage? = nil,
+        developmentIdentities: [KeychainIdentity]? = nil
     ) {
+        self.developmentIdentities = developmentIdentities
         self.vm = vm
         self.diskUsage = diskUsage
         self.macOSVersion = macOSVersion
@@ -86,7 +91,7 @@ public struct MachineReport: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case macOSVersion, xcodes, chip, performanceCores, memoryGB, freeDiskGB, onACPower, tools, canSignWithoutPrompt
         case runningJobIDs, signingIdentities, xcodeAccountSignedIn, simulatorRuntimes, capabilities, binarySHA256
-        case runningUser, vm, diskUsage
+        case runningUser, vm, diskUsage, developmentIdentities
     }
 
     /// An older worker sends none of the newer fields (`signingIdentities`, `xcodeAccountSignedIn`,
@@ -112,6 +117,7 @@ public struct MachineReport: Codable, Equatable, Sendable {
         runningUser = try container.decodeIfPresent(String.self, forKey: .runningUser)
         vm = try container.decodeIfPresent(VMReport.self, forKey: .vm)
         diskUsage = try container.decodeIfPresent(HangarDiskUsage.self, forKey: .diskUsage)
+        developmentIdentities = try container.decodeIfPresent([KeychainIdentity].self, forKey: .developmentIdentities)
     }
 }
 

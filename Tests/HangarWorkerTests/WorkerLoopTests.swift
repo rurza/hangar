@@ -85,6 +85,7 @@ private final class ScriptedConnection: ServerConnection {
         var heartbeatResponses: [HeartbeatResponse]
         var nextJobCalls = 0
         var heartbeats: [HeartbeatRequest] = []
+        var keychainExports: [(UUID, KeychainExportUpload)] = []
     }
 
     private let state: Mutex<State>
@@ -96,6 +97,11 @@ private final class ScriptedConnection: ServerConnection {
 
     var nextJobCalls: Int { state.withLock { $0.nextJobCalls } }
     var heartbeats: [HeartbeatRequest] { state.withLock { $0.heartbeats } }
+    var keychainExports: [(UUID, KeychainExportUpload)] { state.withLock { $0.keychainExports } }
+
+    func keychainExport(id: UUID, _ upload: KeychainExportUpload) async throws {
+        state.withLock { $0.keychainExports.append((id, upload)) }
+    }
 
     func heartbeat(_ request: HeartbeatRequest) async throws -> HeartbeatResponse {
         state.withLock {
@@ -285,6 +291,31 @@ private final class FakeUpdater: WorkerUpdating {
         clock.advance(by: .seconds(30))
         await Self.eventually { !FileManager.default.fileExists(atPath: storage.image("xcode-27.1").path) }
         #expect(FileManager.default.fileExists(atPath: storage.image("xcode-27.3").path))
+        task.cancel()
+        await task.value
+    }
+
+    /// Each heartbeat reports the keychain's Apple Development certificates; an export the server hands out is done
+    /// and sent back under the password the worker chose.
+    @Test func reportsTheKeychainAndAnswersAnExport() async throws {
+        let directory = Self.dataDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let request = KeychainExportRequest(id: UUID(), sha1: "AB12")
+        let connection = ScriptedConnection(heartbeatResponses: [HeartbeatResponse(keychainExport: request)])
+        let keychain = StubKeychain()
+        let loop = WorkerLoop(
+            configuration: WorkerConfiguration(
+                serverURL: URL(string: "http://hangar.test")!, token: "t", dataDirectory: directory),
+            connection: connection, doctor: DoctorTests.doctor(DoctorTests.scriptedRunner()), jobRunner: BlockingJobRunner(),
+            clock: ManualClock(), temporaryRoot: directory + "-tmp", updater: FakeUpdater(), keychain: keychain)
+        let task = Task { await loop.run() }
+        await Self.eventually { !connection.keychainExports.isEmpty }
+        #expect(connection.heartbeats.first?.report.developmentIdentities?.map(\.sha1) == ["AB12"])
+        let (id, upload) = try #require(connection.keychainExports.first)
+        #expect(id == request.id)
+        #expect(upload.p12 == Data("p12 for AB12".utf8))
+        #expect(upload.password == keychain.lastPassword)
+        #expect(upload.error == nil)
         task.cancel()
         await task.value
     }
@@ -502,5 +533,21 @@ private final class FakeUpdater: WorkerUpdating {
         task.cancel()
         await task.value
         #expect(FileManager.default.fileExists(atPath: directory))
+    }
+}
+
+/// One Apple Development identity; its export is a fixed blob, and the password asked for is remembered.
+private final class StubKeychain: KeychainIdentitySource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var password: String?
+    var lastPassword: String? { lock.withLock { password } }
+
+    func developmentIdentities(now: Date) throws -> [KeychainIdentity] {
+        [KeychainIdentity(sha1: "AB12", name: "Apple Development: Jane Doe (X)", teamID: "T", expiresAt: now.addingTimeInterval(86_400))]
+    }
+
+    func exportP12(sha1: String, password: String) throws -> Data {
+        lock.withLock { self.password = password }
+        return Data("p12 for \(sha1)".utf8)
     }
 }

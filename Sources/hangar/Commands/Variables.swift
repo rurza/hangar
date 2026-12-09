@@ -56,7 +56,7 @@ struct Variables: AsyncParsableCommand {
             if value != nil, secret {
                 cli.printError("warning: --value may leave the secret in your shell history; prefer --value-file or stdin.")
             }
-            let resolved = try SecretInput.read(value: value, file: valueFile, console: cli.console)
+            let resolved = try SecretInput.read(value: value, file: valueFile, console: cli.console, prompt: "Value for \(name): ")
             let input = VariableInput(value: resolved, isSecret: secret, asFile: asFile, workflows: target.workflows)
             if let group = target.group {
                 try await cli.api.setGroupVariable(name, input, group: group)
@@ -251,8 +251,14 @@ struct Variables: AsyncParsableCommand {
 /// Reads a variable's value without ever echoing it.
 enum SecretInput {
     /// `value` as given; else the file's contents; else stdin. One trailing newline is stripped from a file or stdin.
-    static func read(value: String?, file: String?, console: Console) throws -> String {
+    /// When stdin is a terminal, `prompt` is shown and one line is read without echo, ended by Return (a pipe is
+    /// still read to its end, so a multi-line value can be piped in).
+    static func read(value: String?, file: String?, console: Console, prompt: String) throws -> String {
         if let value { return value }
+        if file == nil, console.stdinIsTTY {
+            guard let line = console.readSecretLine(prompt) else { throw CLIError("could not read from the terminal") }
+            return line
+        }
         let data: Data
         if let file {
             guard let contents = FileManager.default.contents(atPath: file) else { throw CLIError("cannot read \(file)") }

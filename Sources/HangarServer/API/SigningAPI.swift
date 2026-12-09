@@ -18,9 +18,76 @@ extension HangarServerApp {
             let input = try await request.decode(as: ImportSigningIdentityRequest.self, context: context)
             return try Response.json(try await signing.importIdentity(p12: input.p12, password: input.password), status: .created)
         }
+        // The server Mac's own keychain: only from that Mac, since the export prompt appears there.
+        api.get("signing/keychain") { _, context in
+            try requireLocal(context)
+            return try Response.json(try await keychainIdentities())
+        }
+        // From the server Mac (the page must be open there), or with `machineID` from that machine's keychain: then
+        // its worker exports it after its next heartbeat and `202` answers with the import to follow.
+        api.post("signing/keychain/import") { request, context in
+            let input = try await request.decode(as: ImportKeychainIdentityRequest.self, context: context)
+            if input.machineID == nil { try requireLocal(context) }
+            // Refused before macOS asks about the key, not after.
+            if let existing = try signing.status().identity {
+                throw APIError(
+                    code: "signing_identity_exists",
+                    message: "Hangar already has a signing certificate (\(existing.name)). Remove it first to use another.")
+            }
+            if let machineID = input.machineID {
+                guard let machine = try machines.find(nameOrID: machineID.uuidString) else {
+                    throw APIError(code: "machine_not_found", message: "No machine \(machineID.uuidString).")
+                }
+                guard machine.report?.developmentIdentities?.contains(where: { $0.sha1 == input.sha1.uppercased() }) == true else {
+                    throw APIError(code: "not_found", message: "\(machine.name) does not report that certificate in its keychain.")
+                }
+                return try Response.json(
+                    keychainImports.create(machine: machine, sha1: input.sha1.uppercased(), now: now()), status: .accepted)
+            }
+            let password = randomP12Password()
+            let p12 = try await exportFromKeychain(sha1: input.sha1, password: password)
+            return try Response.json(try await signing.importIdentity(p12: p12, password: password), status: .created)
+        }
+        api.get("signing/keychain/imports/:id") { _, context in
+            guard let id = UUID(uuidString: try context.parameters.require("id")), let found = keychainImports.find(id, now: now())
+            else { throw APIError(code: "not_found", message: "No such keychain import.") }
+            return try Response.json(found)
+        }
         // Deletes the stored copy only; the certificate is not revoked.
         api.delete("signing") { _, _ in
             try Response.json(try await signing.remove())
+        }
+    }
+}
+
+extension HangarServerApp {
+    var keychainSource: any KeychainIdentitySource { setup.keychain ?? LoginKeychainIdentities() }
+
+    /// Off the cooperative pool: the Security framework may wait on the keychain.
+    func keychainIdentities() async throws -> [KeychainIdentity] {
+        let source = keychainSource
+        let date = self.now()
+        return try await offPool {
+            do { return try source.developmentIdentities(now: date) } catch let error as KeychainIdentityError {
+                throw APIError(code: "keychain_unavailable", message: error.description)
+            }
+        }
+    }
+
+    /// Off the cooperative pool: the export waits for the owner to answer macOS's prompt about the private key.
+    func exportFromKeychain(sha1: String, password: String) async throws -> Data {
+        let source = keychainSource
+        return try await offPool {
+            do { return try source.exportP12(sha1: sha1, password: password) } catch let error as KeychainIdentityError {
+                if case .notFound = error { throw APIError(code: "not_found", message: error.description) }
+                throw APIError(code: "keychain_export_refused", message: error.description)
+            }
+        }
+    }
+
+    private func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(with: Result { try work() }) }
         }
     }
 }

@@ -78,19 +78,75 @@ struct Signing: AsyncParsableCommand {
 
     struct Import: HangarCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Use a .p12 you already have (an Apple Development certificate with its key); creates nothing.",
-            discussion: "The password comes from HANGAR_P12_PASSWORD, else from stdin. The server keeps the identity sealed and packs it under a password of its own.")
+            abstract: "Use a .p12 you already have, or an identity from this Mac's keychain; creates nothing.",
+            discussion: """
+                With a file: an Apple Development certificate with its key, exported from Keychain Access. The \
+                password comes from HANGAR_P12_PASSWORD, else from stdin.
+
+                With --keychain: the Apple Development identities in this Mac's keychain (run it on the Mac that has \
+                the certificate, in its own session: macOS asks once to allow exporting the private key). With one, \
+                it is used; with several, --identity picks one by SHA-1 (or its start), team ID or part of its name. \
+                Nothing is written to disk.
+
+                The server keeps the identity sealed and packs it under a password of its own.
+                """)
         @OptionGroup var global: GlobalOptions
-        @Argument(help: "The .p12 file exported from Keychain Access.") var file: String
+        @Argument(help: "The .p12 file exported from Keychain Access.") var file: String?
+        @Flag(help: "Export the identity from this Mac's keychain instead of reading a file.") var keychain = false
+        @Option(help: "With --keychain: the identity's SHA-1 (or its start), team ID or part of its name.") var identity: String?
+
+        func validate() throws {
+            if keychain, file != nil { throw ValidationError("Give a .p12 file or --keychain, not both.") }
+            if !keychain, file == nil { throw ValidationError("Give the .p12 file, or --keychain to use this Mac's keychain.") }
+            if identity != nil, !keychain { throw ValidationError("--identity goes with --keychain.") }
+        }
 
         func run(_ cli: CLI) async throws {
-            guard let data = FileManager.default.contents(atPath: file) else { throw CLIError("cannot read \(file)") }
-            let password = try cli.context.environment["HANGAR_P12_PASSWORD"]
-                ?? SecretInput.read(value: nil, file: nil, console: cli.console)
+            let data: Data
+            let password: String
+            if keychain {
+                let source = LoginKeychainIdentities()
+                let chosen = try Self.choose(identity, from: try source.developmentIdentities(now: Date()), timeZone: cli.timeZone)
+                cli.printError("Exporting \(chosen.name) from the keychain; allow it if macOS asks about the private key.")
+                password = randomP12Password()
+                do {
+                    data = try source.exportP12(sha1: chosen.sha1, password: password)
+                } catch let error as KeychainIdentityError {
+                    throw CLIError(error.description)
+                }
+            } else {
+                guard let file, let contents = FileManager.default.contents(atPath: file) else {
+                    throw CLIError("cannot read \(file ?? "the file")")
+                }
+                data = contents
+                password = try cli.context.environment["HANGAR_P12_PASSWORD"]
+                    ?? SecretInput.read(
+                        value: nil, file: nil, console: cli.console,
+                        prompt: "Password for \((file as NSString).lastPathComponent): ")
+            }
             let status = try await cli.api.importSigningIdentity(p12: data, password: password)
             if cli.json { return try cli.printJSON(status) }
             cli.print("Imported the signing certificate.")
             cli.print(Show.render(status, timeZone: cli.timeZone))
+        }
+
+        /// The one identity `selector` names among `identities`, or an error that lists them.
+        static func choose(_ selector: String?, from identities: [KeychainIdentity], timeZone: TimeZone) throws -> KeychainIdentity {
+            guard !identities.isEmpty else {
+                throw CLIError(
+                    "No unexpired Apple Development identity is in this Mac's keychain. Create one in Xcode › Settings › "
+                        + "Accounts › Manage Certificates, or run `hangar signing create`.")
+            }
+            let matches = KeychainIdentity.matching(selector, in: identities)
+            if matches.count == 1 { return matches[0] }
+            let list = identities.map { identity in
+                "  \(identity.sha1)  \(identity.name)  team \(identity.teamID ?? "?"), until "
+                    + Format.dateTime(identity.expiresAt, timeZone: timeZone)
+            }.joined(separator: "\n")
+            let reason = matches.isEmpty && selector != nil
+                ? "No identity matches '\(selector!)'."
+                : "This keychain has \(identities.count) Apple Development identities."
+            throw CLIError("\(reason) Pick one with --identity <SHA-1, team ID or name>:\n\(list)")
         }
     }
 

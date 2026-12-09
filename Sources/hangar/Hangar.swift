@@ -51,12 +51,22 @@ struct Console: Sendable {
     var writeError: @Sendable (String) -> Void
     var readInput: @Sendable () -> Data
     var isTTY: Bool
+    /// Standard input is a terminal: a secret is then asked for with a prompt and ends at Return, not at EOF.
+    var stdinIsTTY = false
+    /// Shows the prompt on the terminal and reads one line without echo; nil when it cannot (no terminal).
+    var readSecretLine: @Sendable (String) -> String? = { _ in nil }
 
     static let live = Console(
         write: { FileHandle.standardOutput.write(Data($0.utf8)) },
         writeError: { FileHandle.standardError.write(Data($0.utf8)) },
         readInput: { FileHandle.standardInput.readDataToEndOfFile() },
-        isTTY: isatty(STDOUT_FILENO) != 0)
+        isTTY: isatty(STDOUT_FILENO) != 0,
+        stdinIsTTY: isatty(STDIN_FILENO) != 0,
+        readSecretLine: { prompt in
+            var buffer = [CChar](repeating: 0, count: 8192)
+            guard let line = readpassphrase(prompt, &buffer, buffer.count, RPP_REQUIRE_TTY) else { return nil }
+            return String(cString: line)
+        })
 }
 
 /// The commands' dependencies, read from a task-local so tests can run a command with a `StubTransport`

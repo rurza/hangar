@@ -33,6 +33,8 @@ struct CLIHarness {
     var responses: [StubTransport.Response] = []
     var stdin = ""
     var isTTY = false
+    /// Standard input is a terminal that answers each prompt with this line (nil: stdin is a pipe).
+    var terminalLine: String?
     /// The `/events` stream's text; empty means the stream closes at once.
     var events = ""
     var pollInterval: Duration = .seconds(3600)
@@ -53,6 +55,8 @@ struct CLIHarness {
         let transport = StubTransport(responses: responses)
         let capture = Capture()
         let stdinData = Data(stdin.utf8)
+        let terminalLine = terminalLine
+        let prompts = Mutex<[String]>([])
         let eventsText = events
         let context = CLIContext(
             makeAPI: { url, token in
@@ -66,7 +70,13 @@ struct CLIHarness {
                 }
             },
             console: Console(
-                write: { capture.out($0) }, writeError: { capture.err($0) }, readInput: { stdinData }, isTTY: isTTY),
+                write: { capture.out($0) }, writeError: { capture.err($0) }, readInput: { stdinData }, isTTY: isTTY,
+                stdinIsTTY: terminalLine != nil,
+                readSecretLine: { prompt in
+                    prompts.withLock { $0.append(prompt) }
+                    capture.err(prompt)
+                    return terminalLine
+                }),
             environment: environment, timeZone: Self.utc, pollInterval: pollInterval, lostContactAfter: lostContactAfter,
             readFile: { [files] in files[$0] })
 

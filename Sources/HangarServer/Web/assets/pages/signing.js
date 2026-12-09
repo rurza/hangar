@@ -44,6 +44,9 @@ export function signingCard(getSettings, { signal }) {
   const element = card({ class: 'settings-card' });
   let status = null;
   let importing = false;
+  // Certificates in the keychains Hangar can reach, as {identity, source}: the server Mac's own (source null; listed
+  // only when this page is open on that Mac) and each machine's, which its worker exports. Null until loaded.
+  let keychain = null;
 
   async function load() {
     try {
@@ -78,7 +81,9 @@ export function signingCard(getSettings, { signal }) {
           'VM builds need an Apple Development certificate to sign archives, and wait until Hangar has one. '
           + 'Create it here once, or import one you already have.'),
         note ? h('p', { class: 'card-note' }, note) : null,
+        keychainSection(),
         h('div', { class: 'card-actions' }, actions));
+      if (keychain === null) loadKeychain();
       return;
     }
 
@@ -100,6 +105,98 @@ export function signingCard(getSettings, { signal }) {
         fact('Origin', origin)),
       note ? h('p', { class: 'card-note' }, note) : null,
       h('div', { class: 'card-actions' }, actions));
+  }
+
+  async function loadKeychain() {
+    keychain = [];
+    const [local, machines] = await Promise.all([
+      api.get('/signing/keychain', { signal }).catch((error) => (error.code === 'aborted' ? null : [])),
+      api.get('/machines', { signal }).catch(() => []),
+    ]);
+    if (local === null) return;
+    // The server Mac's own certificates first (exported here, at once), then each Mac's that its worker reports;
+    // one entry per certificate.
+    const seen = new Set();
+    const found = [];
+    for (const identity of local) {
+      seen.add(identity.sha1);
+      found.push({ identity, source: null });
+    }
+    for (const machine of machines) {
+      for (const identity of machine.report?.developmentIdentities ?? []) {
+        if (seen.has(identity.sha1)) continue;
+        seen.add(identity.sha1);
+        found.push({ identity, source: machine });
+      }
+    }
+    keychain = found;
+    if (status && !status.identity && !importing) render();
+  }
+
+  /** Waits for a machine's worker to export the certificate; resolves to the server's signing status. */
+  async function followImport(started, control) {
+    let current = started;
+    const deadline = Date.now() + 6 * 60_000;
+    while (current.state === 'waiting' || current.state === 'exporting') {
+      control.textContent = current.state === 'waiting'
+        ? `Asking ${current.machineName}…`
+        : `Click Allow on ${current.machineName}…`;
+      if (Date.now() > deadline) throw new Error(`${current.machineName} did not answer.`);
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      current = await api.get(`/signing/keychain/imports/${current.id}`, { signal });
+    }
+    if (current.state === 'failed') throw new Error(current.message ?? 'The export failed.');
+    return current.status;
+  }
+
+  /** The keychains' certificates, each one click away: Hangar exports it with its key and imports it. */
+  function keychainSection() {
+    if (keychain === null) return null;
+    if (keychain.length === 0) {
+      return h('p', { class: 'card-note' },
+        'Is the certificate in a Mac’s keychain? Add that Mac to Hangar and it shows up here, or run ',
+        h('code', null, 'hangar signing import --keychain'), ' in Terminal on it.');
+    }
+    const anyRemote = keychain.some((entry) => entry.source);
+    return h('div', { class: 'keychain-identities' },
+      h('p', { class: 'card-detail' }, 'Certificates in your Macs’ keychains:'),
+      h('ul', { class: 'keychain-list' }, keychain.map(({ identity, source }) => {
+        const use = button('Use This Certificate', {
+          kind: keychain.length === 1 ? 'primary' : 'secondary',
+          onClick: async () => {
+            const label = use.textContent;
+            use.disabled = true;
+            try {
+              if (source) {
+                const started = await api.post(
+                  '/signing/keychain/import', { sha1: identity.sha1, machineID: source.id }, { signal });
+                status = await followImport(started, use);
+              } else {
+                use.textContent = 'Click Allow on this Mac…';
+                status = await api.post(
+                  '/signing/keychain/import', { sha1: identity.sha1 }, { signal, timeoutMs: 180_000 });
+              }
+              toast('Imported the signing certificate', 'success');
+              render();
+            } catch (error) {
+              use.disabled = false;
+              use.textContent = label;
+              if (error.code !== 'aborted') toast(error.message, 'error');
+            }
+          },
+        });
+        return h('li', { class: 'keychain-item' },
+          h('div', null,
+            h('p', { class: 'signing-title' }, identity.name),
+            h('p', { class: 'card-note' },
+              `${source ? `On ${source.name}` : 'On this Mac'} · team ${identity.teamID ?? 'unknown'} · until ${day(identity.expiresAt)}`)),
+          use);
+      })),
+      h('p', { class: 'card-note' },
+        anyRemote
+          ? 'macOS asks on the Mac that has the certificate to allow exporting its private key: click Allow there. '
+            + 'A Mac’s worker picks the request up within 30 seconds. Nothing is written to disk.'
+          : 'macOS asks once to allow exporting the private key; click Allow. Nothing is written to disk.'));
   }
 
   function focusFirst() {

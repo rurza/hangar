@@ -16,11 +16,18 @@ public struct SetupEnvironment: Sendable {
     /// with the bound address and this Mac's interface addresses. The router test client has no peer, so tests
     /// decide here.
     public var isLocalPeer: (@Sendable (String?) -> Bool)?
+    /// This Mac's chip and disk, for the build mode "Use This Mac" suggests. Nil: `LocalMacFacts.read(home:)`.
+    public var localMacFacts: (@Sendable () -> LocalMacFacts)?
+    /// The Apple Development identities in this user's keychains, and their export. Nil: the login keychain.
+    public var keychain: (any KeychainIdentitySource)?
 
     public init(
         homeDirectory: String, currentDirectory: String, environment: [String: String], runner: any ProcessRunner,
-        installer: any LocalWorkerInstaller, isLocalPeer: (@Sendable (String?) -> Bool)? = nil
+        installer: any LocalWorkerInstaller, isLocalPeer: (@Sendable (String?) -> Bool)? = nil,
+        localMacFacts: (@Sendable () -> LocalMacFacts)? = nil, keychain: (any KeychainIdentitySource)? = nil
     ) {
+        self.localMacFacts = localMacFacts
+        self.keychain = keychain
         self.homeDirectory = homeDirectory
         self.currentDirectory = currentDirectory
         self.environment = environment
@@ -120,6 +127,32 @@ public struct SetupEnvironment: Sendable {
             group.cancelAll()
             return first
         }
+    }
+}
+
+extension SetupEnvironment {
+    /// This Mac as "Use This Mac" sees it: the injected facts, else read now.
+    func readLocalMac() -> LocalMacFacts {
+        if let localMacFacts { return localMacFacts() }
+        return LocalMacFacts.read(home: homeDirectory)
+    }
+}
+
+extension LocalMacFacts {
+    /// The running Mac: Apple silicon by `hw.optional.arm64` (true under Rosetta too), and the home volume's space.
+    static func read(home: String) -> LocalMacFacts {
+        var arm64: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let appleSilicon = sysctlbyname("hw.optional.arm64", &arm64, &size, nil, 0) == 0 && arm64 == 1
+        let values = try? URL(fileURLWithPath: home).resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey, .volumeTotalCapacityKey,
+        ])
+        let important = values?.volumeAvailableCapacityForImportantUsage ?? 0
+        let free = important > 0 ? Double(important) : values?.volumeAvailableCapacity.map(Double.init)
+        let gb = 1_000_000_000.0
+        return LocalMacFacts(
+            appleSilicon: appleSilicon, freeDiskGB: free.map { $0 / gb },
+            diskCapacityGB: values?.volumeTotalCapacity.map { Double($0) / gb })
     }
 }
 

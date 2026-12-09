@@ -49,7 +49,7 @@ You need macOS 15 or later, Xcode, and Tailscale on every Mac. Apple silicon is 
    scripts/server/install-server.sh --bin-dir ~/.local/bin
    ```
 
-2. **Open the web UI** at `http://<server>:8787` and follow the setup page. It asks for an App Store Connect team key and a GitHub token; then create the signing certificate VMs use in **Settings › Signing**.
+2. **Open the web UI** at `http://<server>:8787` and follow the setup page. It asks for an App Store Connect team key and a GitHub token; then create the signing certificate VMs use in **Settings › Signing**, or take one from a keychain (`hangar signing import --keychain`).
 
 3. **Add a Mac.** In **Machines › Add Mac**, run the command shown on the build Mac and type the pairing code:
 

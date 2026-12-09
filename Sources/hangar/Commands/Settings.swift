@@ -39,7 +39,7 @@ struct Settings: AsyncParsableCommand {
         @OptionGroup var global: GlobalOptions
 
         func run(_ cli: CLI) async throws {
-            let token = try SecretInput.read(value: nil, file: nil, console: cli.console)
+            let token = try SecretInput.read(value: nil, file: nil, console: cli.console, prompt: "GitHub token: ")
             guard !token.isEmpty else { throw CLIError("no token on stdin") }
             try await cli.api.setVariable("HANGAR_GITHUB_TOKEN", VariableInput(value: token, isSecret: true))
             if !cli.json { cli.print("Stored the GitHub token.") }

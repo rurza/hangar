@@ -110,8 +110,12 @@ private func setupEnvironment(
     return SetupEnvironment(
         homeDirectory: keys.home.path, currentDirectory: keys.cwd.path,
         environment: ["PATH": "/usr/bin:/bin", "HOME": keys.home.path].merging(environment) { $1 },
-        runner: runner, installer: installer, isLocalPeer: { _ in local })
+        runner: runner, installer: installer, isLocalPeer: { _ in local },
+        localMacFacts: { testMac })
 }
+
+/// The server's Mac in these tests: Apple silicon with room for VMs.
+private let testMac = LocalMacFacts(appleSilicon: true, freeDiskGB: 400, diskCapacityGB: 1000)
 
 private func isGh(_ arguments: [String]) -> @Sendable (ProcessCommand) -> Bool {
     { $0.executable.hasSuffix("env") && Array($0.arguments.drop { $0 != "gh" }.dropFirst()) == arguments }
@@ -134,7 +138,7 @@ private func scriptHostName(_ runner: RecordingProcessRunner, _ name: String = "
                 #expect(response.status == .ok)
                 #expect(try decode(SetupStatus.self, response) == SetupStatus(
                     appStoreConnect: nil, github: nil, machines: 0, apps: 0, localWorker: false, localHostName: "studio",
-                    viewerIsLocal: true))
+                    viewerIsLocal: true, localMac: testMac))
             }
         }
     }
@@ -487,6 +491,42 @@ private func scriptHostName(_ runner: RecordingProcessRunner, _ name: String = "
             #expect(install.vmSetupCommand == "sudo \(keys.home.path)/.local/bin/hangar-worker vm setup")
         }
         #expect(installer.runs.first?.environment["HANGAR_VM"] == nil, "the script picks the mode")
+    }
+
+    /// The setup page's choice reaches the script as its answer: local builds enroll with builds on, VM builds paused.
+    @Test(arguments: [(WorkerBuildMode.local, "0"), (.vm, "1")])
+    func useThisMacPassesTheChosenBuildMode(mode: WorkerBuildMode, variable: String) async throws {
+        let installer = FakeInstaller()
+        let (fixture, _) = try localWorkerFixture(installer: installer)
+        let server = fixture.server
+        installer.handle { run in
+            let code = try #require(run.environment["HANGAR_PAIRING_CODE"])
+            let name = try #require(run.environment["HANGAR_MACHINE_NAME"])
+            let (machine, _) = try server.pairings.redeem(code, from: "127.0.0.1") {
+                try server.createMachine(name: name, maxConcurrentJobs: 1)
+            }
+            if run.environment["HANGAR_VM"] == "1" { _ = try server.machines.setPaused(id: machine.id, true) }
+            return 0
+        }
+        try await fixture.test { client in
+            try await client.execute(
+                uri: "/api/v1/setup/local-worker", method: .post, headers: jsonHeaders,
+                body: try body(LocalWorkerInstallRequest(buildMode: mode))
+            ) { #expect($0.status == .accepted) }
+            let install = try await waitForInstall(client)
+            #expect(install.state == .succeeded)
+            #expect((install.vmSetupCommand != nil) == (mode == .vm))
+        }
+        #expect(installer.runs.first?.environment["HANGAR_VM"] == variable)
+    }
+
+    @Test func aBuildModeIsSuggestedFromTheChipAndTheDisk() {
+        #expect(WorkerBuildMode.recommended(appleSilicon: true, freeDiskGB: 400, diskCapacityGB: 1000).0 == .vm)
+        #expect(WorkerBuildMode.recommended(appleSilicon: false, freeDiskGB: 400, diskCapacityGB: 1000).0 == .local)
+        // A 256 GB Mac mini: VMs would take a large share even while it has room.
+        #expect(WorkerBuildMode.recommended(appleSilicon: true, freeDiskGB: 150, diskCapacityGB: 245).0 == .local)
+        #expect(WorkerBuildMode.recommended(appleSilicon: true, freeDiskGB: 60, diskCapacityGB: 1000).0 == .local)
+        #expect(WorkerBuildMode.recommended(appleSilicon: true, freeDiskGB: nil, diskCapacityGB: nil).0 == .vm)
     }
 
     @Test func aWorkerPathWithASpaceIsQuotedInTheCommand() {

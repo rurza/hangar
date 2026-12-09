@@ -55,8 +55,15 @@ public struct HeartbeatResponse: Codable, Equatable, Sendable {
     /// The Xcode versions queued and running jobs ask for, on any machine: a VM worker keeps every image one of them
     /// picks. Nil from an older server, and then the worker removes no image.
     public var xcodesNeeded: [String]?
+    /// The owner asked to import an identity from this Mac's keychain (Settings › Signing): export it and send it to
+    /// `POST keychain-exports/{id}`. Nil when nothing is asked, and from an older server.
+    public var keychainExport: KeychainExportRequest?
 
-    public init(cancelJobIDs: [UUID] = [], workerUpdate: WorkerUpdate? = nil, xcodesNeeded: [String]? = nil) {
+    public init(
+        cancelJobIDs: [UUID] = [], workerUpdate: WorkerUpdate? = nil, xcodesNeeded: [String]? = nil,
+        keychainExport: KeychainExportRequest? = nil
+    ) {
+        self.keychainExport = keychainExport
         self.cancelJobIDs = cancelJobIDs
         self.workerUpdate = workerUpdate
         self.xcodesNeeded = xcodesNeeded
@@ -109,4 +116,33 @@ public struct JobResult: Codable, Equatable, Sendable {
         self.failureReason = failureReason
         self.outputs = outputs
     }
+}
+
+/// An export the owner asked of this Mac's worker: the identity by its certificate's SHA-1.
+public struct KeychainExportRequest: Codable, Equatable, Sendable {
+    public var id: UUID
+    public var sha1: String
+
+    public init(id: UUID, sha1: String) {
+        self.id = id
+        self.sha1 = sha1
+    }
+}
+
+/// `POST /worker/keychain-exports/{id}`: the exported identity under a one-time password, or why there is none.
+public struct KeychainExportUpload: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public var p12: Data?
+    public var password: String?
+    /// Why the export failed (the prompt was denied, the identity is gone), for the owner.
+    public var error: String?
+
+    public init(p12: Data, password: String) {
+        self.p12 = p12
+        self.password = password
+    }
+
+    public init(error: String) { self.error = error }
+
+    public var description: String { error.map { "<export failed: \($0)>" } ?? "<identity>" }
+    public var debugDescription: String { description }
 }

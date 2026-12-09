@@ -22,7 +22,8 @@ extension HangarServerApp {
                     localHostName: hostName,
                     workerInstallAvailable: InstallRoutes.workerBinary(at: configuration.workerBinaryPath) != nil,
                     viewerIsLocal: local, installedWorker: local ? await setup.installedWorker() : nil,
-                    tailnetName: configuration.allowedHosts.first { $0.hasSuffix(".ts.net") && !$0.hasPrefix("*") }))
+                    tailnetName: configuration.allowedHosts.first { $0.hasSuffix(".ts.net") && !$0.hasPrefix("*") },
+                    localMac: local ? setup.readLocalMac() : nil))
         }
 
         // MARK: App Store Connect
@@ -95,9 +96,14 @@ extension HangarServerApp {
             }
             return try Response.json(install)
         }
-        api.post("setup/local-worker") { _, context in
+        api.post("setup/local-worker") { request, context in
             try requireLocal(context)
-            return try Response.json(try await startLocalWorkerInstall(), status: .accepted)
+            // The body is optional: without one (or without a mode) the script picks its default.
+            let body = try await request.body.collect(upTo: 4096)
+            let input = body.readableBytes == 0
+                ? LocalWorkerInstallRequest()
+                : try JSONCoding.decoder.decode(LocalWorkerInstallRequest.self, from: Data(String(buffer: body).utf8))
+            return try Response.json(try await startLocalWorkerInstall(buildMode: input.buildMode), status: .accepted)
         }
     }
 
@@ -233,11 +239,11 @@ extension HangarServerApp {
     }
 
     /// Enrolls this Mac with a fresh pairing code by running the `/install` script here, for the server's user (a
-    /// launch agent, as the script installs it for anyone). Without a terminal the script picks the default build
-    /// mode: on Apple silicon VM builds, so the Mac is enrolled with builds paused and `vm setup` is left to the owner
-    /// in Terminal (it needs sudo, which the server never runs); on an Intel Mac local builds. Never touches a worker
-    /// already set up on this Mac.
-    func startLocalWorkerInstall() async throws -> LocalWorkerInstall {
+    /// launch agent, as the script installs it for anyone). `buildMode` answers the script's question (`HANGAR_VM`):
+    /// `.local` enrolls the Mac with builds on, building as the server's user; `.vm` enrolls it paused and leaves
+    /// `vm setup` to the owner in Terminal (it needs sudo, which the server never runs). Without one the script picks
+    /// its default: VM builds on Apple silicon, local builds on Intel. Never touches a worker already set up here.
+    func startLocalWorkerInstall(buildMode: WorkerBuildMode? = nil) async throws -> LocalWorkerInstall {
         if let current = localWorkerSetup.current, current.state == .running { return current }
         guard let name = await localHostName.value(setup) else {
             throw APIError(code: "host_name_unknown", message: "Hangar cannot read this Mac's name (scutil --get LocalHostName).")
@@ -271,6 +277,11 @@ extension HangarServerApp {
         var environment = setup.scriptEnvironment
         environment["HANGAR_PAIRING_CODE"] = code
         environment["HANGAR_MACHINE_NAME"] = name
+        switch buildMode {
+        case .vm?: environment["HANGAR_VM"] = "1"
+        case .local?: environment["HANGAR_VM"] = "0"
+        case nil: break
+        }
         if environment["HANGAR_BIN_DIR"] == nil {
             environment["HANGAR_BIN_DIR"] = URL(fileURLWithPath: setup.homeDirectory).appendingPathComponent(".local/bin").path
         }

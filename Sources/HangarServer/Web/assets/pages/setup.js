@@ -597,6 +597,7 @@ function machinesStep(getStatus, onChange, context) {
   let machines = [];
   let install = null; // LocalWorkerInstall while one runs or after it ended
   let pollTimer = null;
+  let lastMode; // the build mode the last install asked for, for Try Again
 
   async function loadMachines() {
     try {
@@ -659,7 +660,7 @@ function machinesStep(getStatus, onChange, context) {
       replaceChildren(local, head,
         install.state === 'succeeded' && install.vmSetupCommand ? vmSetupNext(install.vmSetupCommand) : null,
         log,
-        install.state === 'failed' ? h('div', { class: 'card-actions' }, useThisMacButton('Try Again')) : null);
+        install.state === 'failed' ? h('div', { class: 'card-actions' }, useThisMacButton('Try Again', lastMode)) : null);
       queueMicrotask(() => { log.scrollTop = log.scrollHeight; });
       return;
     }
@@ -694,13 +695,36 @@ function machinesStep(getStatus, onChange, context) {
         + 'server with the latest install-server.sh, or add a Mac below.'));
       return;
     }
+    const mac = status.localMac;
+    if (!mac?.appleSilicon) {
+      replaceChildren(local,
+        h('p', { class: 'card-detail' },
+          `Build on ${status.localHostName}, the Mac Hangar runs on: Hangar installs its worker for your user `
+          + '(into ~/.local/bin, started at login) and enrolls it. Builds run directly on this Mac, as you.'),
+        h('div', { class: 'card-actions' }, useThisMacButton('Use This Mac for Builds', mac ? 'local' : undefined)));
+      return;
+    }
+    const recommended = mac.recommendedBuildMode;
+    const disk = mac.freeDiskGB != null
+      ? ` ${Math.round(mac.freeDiskGB)} GB free`
+        + (mac.diskCapacityGB != null ? ` of ${Math.round(mac.diskCapacityGB)} GB.` : '.')
+      : '';
+    const choice = (mode, title, detail) => h('div', { class: 'build-mode-choice' },
+      h('p', { class: 'card-detail' }, h('strong', null, title + (mode === recommended ? ' (recommended)' : '')), ' ', detail),
+      h('div', { class: 'card-actions' },
+        useThisMacButton(mode === 'vm' ? 'Use This Mac with VM Builds' : 'Use This Mac, Build Locally', mode,
+          mode === recommended ? 'primary' : 'secondary')));
+    const vm = choice('vm', 'In a fresh macOS VM per build.',
+      'A build cannot read your files or Hangar’s data. Takes one command in Terminal afterwards and about 65 GB '
+      + 'of disk (a 26 GB download).');
+    const host = choice('local', 'Directly on this Mac, as you.',
+      'Nothing more to set up and warm caches, but a build can read your files and Hangar’s data.');
     replaceChildren(local,
       h('p', { class: 'card-detail' },
         `Build on ${status.localHostName}, the Mac Hangar runs on: Hangar installs its worker for your user `
-        + '(into ~/.local/bin, started at login) and enrolls it. On Apple silicon it is set up for VM builds, so each '
-        + 'build runs in a fresh macOS VM that cannot read your files or Hangar’s data; that last step takes one '
-        + 'command in Terminal.'),
-      h('div', { class: 'card-actions' }, useThisMacButton('Use This Mac for Builds')));
+        + '(into ~/.local/bin, started at login) and enrolls it.'),
+      h('p', { class: 'card-note' }, mac.recommendationReason + disk),
+      ...(recommended === 'local' ? [host, vm] : [vm, host]));
   }
 
   /**
@@ -730,12 +754,14 @@ function machinesStep(getStatus, onChange, context) {
     return port(url) === port(location) ? null : serverURL;
   }
 
-  function useThisMacButton(label) {
+  /** Installs the worker here; `mode` ('vm' or 'local') answers the script's build question, else it picks. */
+  function useThisMacButton(label, mode, kind = 'primary') {
     const control = button(label, {
-      kind: 'primary',
+      kind,
       onClick: async () => {
+        lastMode = mode;
         try {
-          install = await withBusy(control, 'Starting…', () => api.post('/setup/local-worker'));
+          install = await withBusy(control, 'Starting…', () => api.post('/setup/local-worker', mode ? { buildMode: mode } : undefined));
         } catch (error) {
           install = { state: 'failed', lines: [], message: error.message };
         }
@@ -776,7 +802,7 @@ function machinesStep(getStatus, onChange, context) {
       h('h3', { class: 'machine-group-title' }, 'Signing'),
       h('p', { class: 'card-note' },
         'VM builds sign archives with Hangar’s own Apple Development certificate, and wait until it has one. '
-        + 'Create it once in ',
+        + 'Create it, or take one from a keychain, once in ',
         h('a', { href: '/settings', 'data-link': true }, 'Settings › Signing'),
         '. Distribution signing for exports and TestFlight stays with App Store Connect.'),
       individual && noAccount.length
