@@ -498,9 +498,16 @@ struct VMCommand: AsyncParsableCommand {
             let control = GuestControlReader()
             let bundle: GuestJobBundle
             do { bundle = try control.readBundle() } catch { throw VMCommand.fail("\(error)") }
+            // Standard output is a pipe to the host, so block-buffered: each line is flushed at once, or the host never
+            // sees the provisioning request the guest is waiting on.
             let outcome = await GuestJobRunner().run(
-                bundle, cancelled: { control.isCancelled }, stopReason: { control.stopReason })
+                bundle, control: control,
+                emit: { line in
+                    print(line)
+                    fflush(stdout)
+                })
             print(GuestJobRunner.outcomeLine(outcome))
+            fflush(stdout)
         }
     }
 }

@@ -7,7 +7,7 @@ import Testing
 
 /// A clock that only moves when the test advances it. Every sleep is recorded (as its requested duration) in the same
 /// step that registers it, so a test that has seen a sleep recorded can advance without racing the sleeper.
-private final class ManualClock: Clock, Sendable {
+final class ManualClock: Clock, Sendable {
     struct Instant: InstantProtocol {
         var offset: Duration
         func advanced(by duration: Duration) -> Instant { Instant(offset: offset + duration) }
@@ -27,6 +27,10 @@ private final class ManualClock: Clock, Sendable {
     }
 
     private let state = Mutex(State())
+    /// Called once a sleep is registered, so a test can wait for it instead of polling.
+    private let onSleep: (@Sendable () -> Void)?
+
+    init(onSleep: (@Sendable () -> Void)? = nil) { self.onSleep = onSleep }
 
     var now: Instant { state.withLock { $0.now } }
     var minimumResolution: Duration { .zero }
@@ -49,7 +53,7 @@ private final class ManualClock: Clock, Sendable {
                 switch decision {
                 case .cancelled: continuation.resume(throwing: CancellationError())
                 case .immediate: continuation.resume()
-                case .registered: break  // advance(by:) or onCancel resumes it, whichever removes it first.
+                case .registered: onSleep?()  // advance(by:) or onCancel resumes it, whichever removes it first.
                 }
             }
         } onCancel: {

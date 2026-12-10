@@ -117,11 +117,19 @@ public struct GuestJobRunner: Sendable {
 
     private let runner: any ProcessRunner
     private let home: String
+    private let clock: any Clock<Duration>
+    private let provisioningTimeout: Duration
     private let logger = Logger(label: "app.hangar.worker.guest")
 
-    public init(runner: any ProcessRunner = LiveProcessRunner(), home: String = NSHomeDirectory()) {
+    /// `provisioningTimeout` bounds the wait for the host's answer to the archive's provisioning request, on `clock`.
+    public init(
+        runner: any ProcessRunner = LiveProcessRunner(), home: String = NSHomeDirectory(),
+        clock: any Clock<Duration> = ContinuousClock(), provisioningTimeout: Duration = .seconds(600)
+    ) {
         self.runner = runner
         self.home = home
+        self.clock = clock
+        self.provisioningTimeout = provisioningTimeout
     }
 
     /// The data directory in the guest: the image's workspace volume (Xcode Cloud's `/Volumes/workspace`), which holds
@@ -132,21 +140,16 @@ public struct GuestJobRunner: Sendable {
 
     public static let workspaceVolume = "/Volumes/workspace"
 
-    /// Runs the job described by `bundle`. `cancelled` and `stopReason` come from the host's control lines.
+    /// Runs the job described by `bundle`. Cancelling and the stop reason come from the host's control lines on
+    /// `control`; `emit` writes a line to the host (standard output, flushed at once).
     public func run(
-        _ bundle: GuestJobBundle, cancelled: @escaping @Sendable () -> Bool, stopReason: @escaping @Sendable () -> String?,
+        _ bundle: GuestJobBundle, control: GuestControlReader, emit: @escaping @Sendable (String) -> Void,
         connection makeConnection: (URL, String) -> any ServerConnection = { HTTPServerConnection(baseURL: $0, token: $1) }
     ) async -> GuestRunOutcome {
         let connection = makeConnection(bundle.serverURL, bundle.token)
         var assignment = bundle.assignment
         // Never in a guest, even from a host that forgot to remove it.
         assignment.appStoreConnectKey = nil
-        let signing = bundle.signing ?? JobRunner.GuestSigning()
-        do {
-            try Self.installProfiles(signing.profiles, home: home)
-        } catch {
-            logger.error("could not install the development profiles: \(error)")
-        }
         let names = Set(assignment.environment.map(\.name))
         assignment.environment += GuestJobBundle.homebrewEnvironment.filter { !names.contains($0.name) }
         let keychain: JobKeychain?
@@ -160,15 +163,45 @@ public struct GuestJobRunner: Sendable {
         let jobRunner = JobRunner(
             connection: connection, runner: runner, locator: XcodeLocator(runner: runner), dataDirectory: dataDirectory,
             machineName: bundle.machineName, keychain: keychain, preparationNote: bundle.vmNote,
-            // Until the guest asks its host mid-job, the answer is what the host sent before boot.
-            mode: bundle.handsOffArchive
-                ? .guest(GuestProvisioner { _ in
-                    JobProvisioning(
-                        profiles: signing.profiles, missing: signing.missing, developmentKey: signing.developmentKey,
-                        notes: signing.notes, teamID: signing.teamID)
-                })
-                : .standard)
-        return await jobRunner.execute(assignment, cancelled: cancelled, stopReason: stopReason)
+            mode: bundle.handsOffArchive ? .guest(provisioner(control: control, emit: emit)) : .standard)
+        return await jobRunner.execute(
+            assignment, cancelled: { control.isCancelled }, stopReason: { control.stopReason })
+    }
+
+    /// Asks the host for the archive's development profiles: emits the request line, then waits for the answer on
+    /// `control`, at most `provisioningTimeout`, and installs the profiles where Xcode looks. A cancel or a vanished
+    /// host ends the wait at once.
+    func provisioner(control: GuestControlReader, emit: @escaping @Sendable (String) -> Void) -> GuestProvisioner {
+        let clock = clock
+        let timeout = provisioningTimeout
+        let home = home
+        return GuestProvisioner { request in
+            // The wait ignores task cancellation, so the timeout ends it the way the host would: with a failure.
+            let timer = Task {
+                do { try await clock.sleep(for: timeout) } catch { return }
+                control.apply(.provisioningFailed(
+                    "the host did not answer the request for development profiles within \(Self.described(timeout))"))
+            }
+            defer { timer.cancel() }
+            emit(Self.provisioningLine(request))
+            switch await control.provisioningReply() {
+            case .answer(let answer):
+                do {
+                    try Self.installProfiles(answer.profiles, home: home)
+                } catch {
+                    throw GuestProvisioningError.failed("could not install the development profiles: \(error)")
+                }
+                return answer
+            case .failed(let reason): throw GuestProvisioningError.failed(reason)
+            case .cancelled: throw GuestProvisioningError.cancelled
+            }
+        }
+    }
+
+    /// "10 min", or "90 s" when not whole minutes.
+    private static func described(_ duration: Duration) -> String {
+        let seconds = duration.components.seconds
+        return seconds % 60 == 0 ? "\(seconds / 60) min" : "\(seconds) s"
     }
 
     /// Where Xcode looks for installed profiles: `UserData/Provisioning Profiles` since Xcode 16, `MobileDevice`

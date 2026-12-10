@@ -247,7 +247,7 @@ import Testing
             assignment: assignment, token: "hgj_t", serverURL: URL(string: "http://127.0.0.1:8787")!, identity: nil,
             vmNote: "VM: restored slot 0's saved state in 4.5 s on mini", machineName: "mini (VM)")
         let outcome = await GuestJobRunner(runner: runner, home: home).run(
-            bundle, cancelled: { false }, stopReason: { nil },
+            bundle, control: GuestControlReader(), emit: { _ in },
             connection: { url, token in
                 made.withLock { $0 = (url, token) }
                 return connection
@@ -262,5 +262,70 @@ import Testing
         #expect(connection.logLines.first == "VM: restored slot 0's saved state in 4.5 s on mini")
         #expect(result.failureReason?.contains("keychain") == true)
         #expect(connection.result == result)
+    }
+
+    private static func temporaryHome() throws -> String {
+        let home = NSTemporaryDirectory() + "hangar-guest-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+        return home
+    }
+
+    @Test func theProvisionerEmitsTheRequestThenInstallsTheAnswer() async throws {
+        let home = try Self.temporaryHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let reader = GuestControlReader()
+        let emitted = Mutex<[String]>([])
+        // The host answers only once it has seen the request line.
+        let provisioner = GuestJobRunner(runner: RecordingProcessRunner(), home: home, clock: ManualClock())
+            .provisioner(control: reader, emit: { line in
+                emitted.withLock { $0.append(line) }
+                if GuestJobRunner.parseProvisioningRequest(line) != nil { reader.apply(.provisioning(Self.answer)) }
+            })
+        let request = GuestProvisioningRequest(platform: .iOS, bundleIDs: ["com.acme.demo"])
+        #expect(try await provisioner.request(request) == Self.answer)
+        #expect(emitted.withLock { $0 }.map(GuestJobRunner.parseProvisioningRequest) == [request])
+        for directory in GuestJobRunner.profileDirectories(home: home) {
+            #expect(FileManager.default.contents(atPath: directory + "/AB-12.mobileprovision") == Data([1, 2, 3]))
+        }
+    }
+
+    @Test func theProvisionerGivesUpAfterTheTimeout() async throws {
+        let (slept, signal) = AsyncStream.makeStream(of: Void.self)
+        let clock = ManualClock(onSleep: { signal.yield() })
+        let reader = GuestControlReader()
+        let provisioner = GuestJobRunner(
+            runner: RecordingProcessRunner(), home: NSTemporaryDirectory(), clock: clock, provisioningTimeout: .seconds(600)
+        ).provisioner(control: reader, emit: { _ in })
+        let waiting = Task { try await provisioner.request(GuestProvisioningRequest(platform: .iOS, bundleIDs: ["com.acme.demo"])) }
+        var iterator = slept.makeAsyncIterator()
+        await iterator.next()
+        #expect(clock.requested == [.seconds(600)])
+        clock.advance(by: .seconds(600))
+        await #expect {
+            _ = try await waiting.value
+        } throws: { error in
+            guard case GuestProvisioningError.failed(let reason) = error else { return false }
+            return reason == "the host did not answer the request for development profiles within 10 min"
+        }
+    }
+
+    @Test func aCancelWhileWaitingThrowsCancelled() async throws {
+        let (parked, signal) = AsyncStream.makeStream(of: Void.self)
+        let reader = GuestControlReader(onWait: { signal.yield() })
+        let clock = ManualClock()
+        let provisioner = GuestJobRunner(runner: RecordingProcessRunner(), home: NSTemporaryDirectory(), clock: clock)
+            .provisioner(control: reader, emit: { _ in })
+        let waiting = Task { try await provisioner.request(GuestProvisioningRequest(platform: .iOS, bundleIDs: nil)) }
+        var iterator = parked.makeAsyncIterator()
+        await iterator.next()
+        reader.apply(.cancel(reason: nil))
+        await #expect {
+            _ = try await waiting.value
+        } throws: { error in
+            guard case GuestProvisioningError.cancelled = error else { return false }
+            return true
+        }
+        // The timeout stops with the wait.
+        #expect(clock.sleeperCount == 0)
     }
 }
