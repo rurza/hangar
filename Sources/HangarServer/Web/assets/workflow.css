@@ -300,7 +300,7 @@
 .wf-explain strong { font-weight: 600; }
 
 .wf-form { display: grid; gap: var(--space-3); }
-.wf-field { display: grid; gap: var(--space-1); min-width: 0; }
+.wf-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); min-width: 0; }
 .wf-field-label { font: var(--subhead); font-weight: 600; letter-spacing: -0.24px; }
 .wf-field-hint { color: var(--secondary); font: var(--footnote); letter-spacing: -0.08px; }
 .wf-field-error { color: var(--failure); font: var(--footnote); letter-spacing: -0.08px; }
@@ -480,7 +480,8 @@
 .wf-dependent-note { padding: 0 12px 12px; color: var(--secondary); font: var(--footnote); }
 
 /* Facts: label and value on one baseline. */
-.wf-facts { display: grid; margin: 0; border-radius: var(--radius-sm); background: var(--fill); }
+/* One column no wider than the sheet, so a long value (a branch name in the picker) can't push the rows past it. */
+.wf-facts { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; border-radius: var(--radius-sm); background: var(--fill); }
 .wf-fact {
   position: relative;
   display: flex;
@@ -490,7 +491,7 @@
   padding: 11px 12px;
 }
 .wf-fact + .wf-fact::before { content: ""; position: absolute; top: 0; left: 12px; right: 0; border-top: 0.5px solid var(--separator); }
-.wf-fact dt { color: var(--secondary); font: var(--subhead); letter-spacing: -0.24px; }
+.wf-fact dt { flex-shrink: 0; white-space: nowrap; color: var(--secondary); font: var(--subhead); letter-spacing: -0.24px; }
 .wf-fact dd { margin: 0; font: var(--subhead); letter-spacing: -0.24px; text-align: right; overflow-wrap: anywhere; min-width: 0; }
 .wf-fact:has(.wf-fact-guesses) { flex-wrap: wrap; }
 .wf-fact-guesses { flex-basis: 100%; }
