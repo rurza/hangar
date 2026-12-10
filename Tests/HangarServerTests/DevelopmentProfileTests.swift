@@ -120,11 +120,11 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
 
     func service(
         _ asc: ProvisioningASC, credentials: ASCCredentials? = team, developmentKey: AppStoreConnectKey? = nil,
-        identity: SigningIdentityInfo? = identity
+        identity: SigningIdentityInfo? = identity, knownApps: [App] = [app]
     ) -> DevelopmentProfileService {
         DevelopmentProfileService(
-            credentials: { credentials }, developmentKey: { developmentKey }, identity: { identity }, factory: { _ in asc },
-            now: { Self.now })
+            credentials: { credentials }, developmentKey: { developmentKey }, identity: { identity },
+            knownApps: { knownApps }, factory: { _ in asc }, now: { Self.now })
     }
 
     @Test func itUsesExistingProfilesWithHangarsCertificateAndCreatesOnlyTheMissingOnes() async {
@@ -315,6 +315,98 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         let (first, second) = await (one, two)
         #expect(first.profiles.map(\.bundleID) == ["com.acme.legilo"])
         #expect(second.profiles.map(\.bundleID) == ["com.acme.legilo", "com.acme.legilo.widget"])
+    }
+
+    @Test func theLongestMatchingRootOwnsAnID() {
+        let owners = [
+            BundleIDOwner(root: "com.acme", name: "Acme", isThisApp: true),
+            BundleIDOwner(root: "com.acme.pro", name: "Acme Pro", isThisApp: false),
+        ]
+        #expect(DevelopmentProfileService.owner(of: "com.acme.pro.widget", among: owners)?.name == "Acme Pro")
+        #expect(DevelopmentProfileService.owner(of: "com.acme.widget", among: owners)?.name == "Acme")
+        #expect(DevelopmentProfileService.owner(of: "com.acme-dock", among: owners)?.name == "Acme")
+        #expect(DevelopmentProfileService.owner(of: "org.other", among: owners) == nil)
+    }
+
+    static let legiloAndBatFi = [
+        ASCApp(id: "42", name: "Legilo", bundleID: "com.acme.legilo"), ASCApp(id: "7", name: "BatFi", bundleID: "com.acme.batfi"),
+    ]
+
+    @Test func anotherAppsIDIsRefusedAndKeepsTheKeyAway() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let asc = ProvisioningASC(state, apps: Self.legiloAndBatFi)
+        let result = await service(asc, developmentKey: Self.developmentKey).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.legilo", "com.acme.batfi", "com.acme.legilo.intents"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo"])
+        #expect(result.missing.contains(MissingProfile(bundleID: "com.acme.batfi", reason: "belongs to BatFi")))
+        #expect(result.missing.contains(MissingProfile(bundleID: "com.acme.legilo.intents", reason: Self.unregistered)))
+        // An own ID is missing, yet the refusal withholds the key.
+        #expect(result.developmentKey == nil)
+        #expect(!asc.state.withLock { $0.calls }.contains("create B5"))
+    }
+
+    @Test func aNestedAppTakesItsOwnIDsAndItsParentCannot() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = [
+            ASCBundleIdentifier(id: "A1", identifier: "com.acme", platform: "IOS"),
+            ASCBundleIdentifier(id: "A2", identifier: "com.acme.widget", platform: "IOS"),
+            ASCBundleIdentifier(id: "P1", identifier: "com.acme.pro", platform: "IOS"),
+            ASCBundleIdentifier(id: "P2", identifier: "com.acme.pro.widget", platform: "IOS"),
+        ]
+        let apps = [
+            ASCApp(id: "1", name: "Acme", bundleID: "com.acme"), ASCApp(id: "2", name: "Acme Pro", bundleID: "com.acme.pro"),
+        ]
+        let acme = App(id: UUID(), slug: "acme", name: "Acme", repoURL: "r", appStoreConnectAppID: "1", createdAt: Self.now)
+        let pro = App(id: UUID(), slug: "acme-pro", name: "Acme Pro", repoURL: "r", appStoreConnectAppID: "2", createdAt: Self.now)
+
+        let parent = await service(ProvisioningASC(state, apps: apps), knownApps: [acme, pro]).provision(
+            app: acme, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme", "com.acme.pro.widget"])
+        #expect(parent.profiles.map(\.bundleID) == ["com.acme"])
+        #expect(parent.missing == [MissingProfile(bundleID: "com.acme.pro.widget", reason: "belongs to Acme Pro")])
+
+        let nested = await service(ProvisioningASC(state, apps: apps), knownApps: [acme, pro]).provision(
+            app: pro, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme.pro", "com.acme.pro.widget"])
+        #expect(nested.profiles.map(\.bundleID) == ["com.acme.pro", "com.acme.pro.widget"])
+        #expect(nested.missing.isEmpty)
+    }
+
+    @Test func aHangarAppsNameNamesTheOwner() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let apps = [
+            ASCApp(id: "42", name: "Legilo", bundleID: "com.acme.legilo"),
+            ASCApp(id: "7", name: "BatFi (old)", bundleID: "com.acme.batfi"),
+        ]
+        let batfi = App(id: UUID(), slug: "batfi", name: "BatFi", repoURL: "r", appStoreConnectAppID: "7", createdAt: Self.now)
+        let result = await service(ProvisioningASC(state, apps: apps), knownApps: [Self.app, batfi]).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme.legilo", "com.acme.batfi"])
+        #expect(result.missing == [MissingProfile(bundleID: "com.acme.batfi", reason: "belongs to BatFi")])
+    }
+
+    @Test func unreadableHangarAppsLeaveTheAppStoreConnectNames() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        struct Unreadable: Error {}
+        let asc = ProvisioningASC(state, apps: Self.legiloAndBatFi)
+        let service = DevelopmentProfileService(
+            credentials: { Self.team }, developmentKey: { nil }, identity: { Self.identity },
+            knownApps: { throw Unreadable() }, factory: { _ in asc },
+            now: { Self.now })
+        let result = await service.provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme.legilo", "com.acme.batfi"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo"])
+        #expect(result.missing == [MissingProfile(bundleID: "com.acme.batfi", reason: "belongs to BatFi")])
+    }
+
+    @Test func anIDNoKnownRootMatchesIsAccepted() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles() + [ASCBundleIdentifier(id: "V1", identifier: "net.vendor.helper", platform: "IOS")]
+        let result = await service(ProvisioningASC(state, apps: Self.legiloAndBatFi)).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme.legilo", "net.vendor.helper"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo", "net.vendor.helper"])
+        #expect(result.missing.isEmpty)
     }
 
     @Test func aBundleIDIsValidOnlyAsLettersDigitsDotsAndDashes() {

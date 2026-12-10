@@ -7,8 +7,11 @@ import Logging
 /// (VM builds design, *Signing*; security review 2026-11-06, C1).
 ///
 /// Which bundle IDs it answers for depends on the request. With a list (the IDs the archive signs, as Xcode resolved
-/// them in the guest), it answers for each listed ID registered for the team on the archive's platform; a listed ID
-/// that is not registered is missing ("not registered for this team — …"), except on macOS, where it is only a note:
+/// them in the guest), it answers for each listed ID registered for the team on the archive's platform, except one
+/// that belongs to another app: an ID is owned by the team's App Store Connect app whose bundle ID is its longest
+/// match (`root`, `root.*`, `root-*`), and one another app owns is refused ("belongs to …"), so a parent app's build
+/// (`com.acme`) cannot take a nested app's IDs (`com.acme.pro.*`). An ID no app's bundle ID matches is accepted (a
+/// known residual: nothing records its owner). A listed ID that is not registered is missing ("not registered for this team — …"), except on macOS, where it is only a note:
 /// an unregistered macOS helper may sign with the certificate alone. Without a list (an older worker, or a guest
 /// that could not list them), it guesses: the app's App Store Connect bundle ID and every registered one of the
 /// archive's platform that continues it (`root.*`, `root-*`).
@@ -19,7 +22,8 @@ import Logging
 /// listed as missing, with the reason. The optional development key then comes along for the guest's
 /// `-allowProvisioningUpdates` when the whole request failed (no key, no certificate, App Store Connect
 /// unreachable…), when the guess left anything missing, or, for a listed request, when a missing ID is one of the
-/// app's own (`root`, `root.*`, `root-*`): listing a made-up ID of someone else's does not summon it.
+/// app's own (`root`, `root.*`, `root-*`) and no listed ID was refused: listing a made-up ID of someone else's does
+/// not summon it, and a refused ID cannot have Xcode create the profile the server just refused.
 ///
 /// Requests for the same app, profile type and list share one lookup, so two VM slots never create two profiles at
 /// once, and two different lists never share an answer.
@@ -30,6 +34,8 @@ public actor DevelopmentProfileService {
     let credentials: @Sendable () throws -> ASCCredentials?
     let developmentKey: @Sendable () throws -> AppStoreConnectKey?
     let identity: @Sendable () throws -> SigningIdentityInfo?
+    /// Hangar's apps, which name an App Store Connect app's owner by Hangar's name for it.
+    let knownApps: @Sendable () throws -> [App]
     let factory: @Sendable (ASCCredentials) -> any AppStoreConnectClient
     let now: @Sendable () -> Date
     private let logger = Logger(label: "app.hangar.server.profiles")
@@ -38,12 +44,13 @@ public actor DevelopmentProfileService {
     init(
         credentials: @escaping @Sendable () throws -> ASCCredentials?,
         developmentKey: @escaping @Sendable () throws -> AppStoreConnectKey?,
-        identity: @escaping @Sendable () throws -> SigningIdentityInfo?,
+        identity: @escaping @Sendable () throws -> SigningIdentityInfo?, knownApps: @escaping @Sendable () throws -> [App],
         factory: @escaping @Sendable (ASCCredentials) -> any AppStoreConnectClient, now: @escaping @Sendable () -> Date
     ) {
         self.credentials = credentials
         self.developmentKey = developmentKey
         self.identity = identity
+        self.knownApps = knownApps
         self.factory = factory
         self.now = now
     }
@@ -62,6 +69,24 @@ public actor DevelopmentProfileService {
     /// (`rootX`, `root2`) is another app's.
     static func isOwn(_ identifier: String, root: String) -> Bool {
         identifier == root || identifier.hasPrefix(root + ".") || identifier.hasPrefix(root + "-")
+    }
+
+    /// The owner of `identifier`: the one whose root is its longest match by `isOwn`; nil when none matches.
+    static func owner(of identifier: String, among owners: [BundleIDOwner]) -> BundleIDOwner? {
+        owners.filter { isOwn(identifier, root: $0.root) }.max { $0.root.count < $1.root.count }
+    }
+
+    /// Every team app's bundle ID as a root, named by Hangar's app for it when there is one.
+    private func owners(_ apps: [ASCApp], app: App) -> [BundleIDOwner] {
+        var names: [String: String] = [:]
+        do {
+            for known in try knownApps() { names[known.appStoreConnectAppID] = known.name }
+        } catch {
+            logger.error("could not read Hangar's apps to name bundle ID owners: \(error)")
+        }
+        return apps.filter { !$0.bundleID.isEmpty }.map {
+            BundleIDOwner(root: $0.bundleID, name: names[$0.id] ?? $0.name, isThisApp: $0.id == app.appStoreConnectAppID)
+        }
     }
 
     /// What the guest of `app`'s archive for `platform` signs with, for `bundleIDs` (nil or empty: guessed by name).
@@ -130,17 +155,31 @@ public actor DevelopmentProfileService {
         } else {
             return allMissing("App Store Connect does not list Hangar’s signing certificate (serial \(identity.serialNumber))")
         }
-        guard let root = try await client.app(id: app.appStoreConnectAppID)?.bundleID, !root.isEmpty else {
+        // A listed request needs every team app (to tell whose an ID is); the guess needs only this one.
+        let teamApps = listed == nil ? nil : try await client.apps()
+        let thisApp =
+            if let teamApps { teamApps.first { $0.id == app.appStoreConnectAppID } } else {
+                try await client.app(id: app.appStoreConnectAppID)
+            }
+        guard let root = thisApp?.bundleID, !root.isEmpty else {
             return allMissing("App Store Connect has no app \(app.appStoreConnectAppID) for \(app.name)")
         }
         let type = Self.profileType(platform)
         let registered = try await client.bundleIdentifiers().filter { type.bundleIDPlatforms.contains($0.platform) }
         var result = JobProvisioning(teamID: identity.teamID)
         let bundleIDs: [ASCBundleIdentifier]
+        var refused = false
         if let listed {
+            let owners = owners(teamApps ?? [], app: app)
             var found: [ASCBundleIdentifier] = []
             for identifier in listed {
-                if let bundleID = registered.first(where: { $0.identifier == identifier }) {
+                if let owner = Self.owner(of: identifier, among: owners), !owner.isThisApp {
+                    refused = true
+                    result.missing.append(MissingProfile(bundleID: identifier, reason: "belongs to \(owner.name)"))
+                    logger.warning(
+                        "refused \(app.slug)’s request for a development profile for \(identifier): it belongs to \(owner.name)",
+                        metadata: ["app": "\(app.slug)"])
+                } else if let bundleID = registered.first(where: { $0.identifier == identifier }) {
                     found.append(bundleID)
                 } else if platform == .macOS {
                     result.notes.append("no development profile for \(identifier): \(Self.unregisteredReason)")
@@ -163,7 +202,7 @@ public actor DevelopmentProfileService {
         let keyMayCome =
             listed == nil
             ? !result.missing.isEmpty
-            : result.missing.contains { Self.isOwn($0.bundleID, root: root) }
+            : !refused && result.missing.contains { Self.isOwn($0.bundleID, root: root) }
         result.missing.sort { $0.bundleID < $1.bundleID }
         return (result, keyMayCome)
     }
@@ -223,4 +262,11 @@ public actor DevelopmentProfileService {
         default: return String(describing: error)
         }
     }
+}
+
+/// A team app's bundle ID as the root of the IDs it owns, under the name the server reports it by.
+struct BundleIDOwner: Equatable, Sendable {
+    var root: String
+    var name: String
+    var isThisApp: Bool
 }
