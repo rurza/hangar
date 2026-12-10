@@ -37,7 +37,8 @@ public enum TestFlightError: Error, Equatable, CustomStringConvertible {
 /// submission) becomes a warning on the step and the job still succeeds.
 public struct TestFlightAction: PostActionModule {
     private static let pollInterval = Duration.seconds(30)
-    /// How often, and how many times, a call App Store Connect answers with "no such build" is made again.
+    /// How often a call App Store Connect answers with "no such build" is made again, and how many times in all over
+    /// the run (three minutes), however many calls there are.
     static let unseenBuildInterval = Duration.seconds(15)
     static let unseenBuildRetries = 12
 
@@ -137,16 +138,17 @@ public struct TestFlightAction: PostActionModule {
         await progress.set(Stage.processing, .succeeded, build.processingState)
 
         var warnings: [String] = []
+        var unseenRetriesLeft = Self.unseenBuildRetries
         if !settings.groups.isEmpty {
             await progress.set(Stage.groups, .running)
-            let outcome = await addToGroups(build, client: client, context: context)
+            let outcome = await addToGroups(build, client: client, context: context, unseenRetriesLeft: &unseenRetriesLeft)
             warnings += outcome.problems.map { "Groups: \($0)" }
             await progress.set(Stage.groups, outcome.problems.isEmpty ? .succeeded : .warning, outcome.detail)
         }
         if settings.whatToTest {
             await progress.set(Stage.whatToTest, .running)
             do {
-                let detail = try await setWhatToTest(build, client: client, context: context)
+                let detail = try await setWhatToTest(build, client: client, context: context, unseenRetriesLeft: &unseenRetriesLeft)
                 await progress.set(Stage.whatToTest, detail == nil ? .skipped : .succeeded, detail ?? "No TestFlight/WhatToTest.*.txt")
             } catch {
                 let reason = Self.reason(error)
@@ -159,7 +161,7 @@ public struct TestFlightAction: PostActionModule {
             await progress.set(Stage.review, .running)
             context.log("submitting for beta review")
             do {
-                try await whileBuildSettles(context) { try await client.submitForBetaReview(buildID: build.id) }
+                try await whileBuildSettles(context, &unseenRetriesLeft) { try await client.submitForBetaReview(buildID: build.id) }
                 await progress.set(Stage.review, .succeeded, "Submitted")
             } catch {
                 let reason = Self.reason(error)
@@ -229,17 +231,19 @@ public struct TestFlightAction: PostActionModule {
         return nsError.domain == NSURLErrorDomain
     }
 
-    /// Runs `operation`, and again every 15 s for up to 3 minutes while App Store Connect answers that the build does
-    /// not exist. `/v1/builds` can list a build as VALID a while before the rest of App Store Connect knows it, so
-    /// the first call after processing (adding it to a group, What to Test, the review) is sometimes refused with
-    /// "There is no resource of type 'builds' with id …" although the build is there.
-    private func whileBuildSettles(_ context: PostActionContext, _ operation: () async throws -> Void) async throws {
-        var retries = 0
+    /// Runs `operation`, and again every 15 s while App Store Connect answers that the build does not exist and
+    /// `retriesLeft` (shared by the whole run, so three minutes in all) lasts. `/v1/builds` can list a build as VALID a
+    /// while before the rest of App Store Connect knows it, so the first call after processing (adding it to a group,
+    /// What to Test, the review) is sometimes refused with "There is no resource of type 'builds' with id …" although
+    /// the build is there.
+    private func whileBuildSettles(
+        _ context: PostActionContext, _ retriesLeft: inout Int, _ operation: () async throws -> Void
+    ) async throws {
         while true {
             do {
                 return try await operation()
-            } catch where Self.isUnseenBuild(error) && retries < Self.unseenBuildRetries {
-                retries += 1
+            } catch where Self.isUnseenBuild(error) && retriesLeft > 0 {
+                retriesLeft -= 1
                 context.log("App Store Connect does not know the build yet; asking again in \(Self.unseenBuildInterval.components.seconds) s")
                 try await context.clock.sleep(for: Self.unseenBuildInterval)
             }
@@ -260,7 +264,9 @@ public struct TestFlightAction: PostActionModule {
 
     /// Adds the build to each named group, one at a time, and carries on past a refusal. A group that gets every
     /// build automatically is left alone: App Store Connect refuses to assign one by hand (HTTP 422).
-    private func addToGroups(_ build: ASCBuild, client: any AppStoreConnectClient, context: PostActionContext) async -> GroupsOutcome {
+    private func addToGroups(
+        _ build: ASCBuild, client: any AppStoreConnectClient, context: PostActionContext, unseenRetriesLeft: inout Int
+    ) async -> GroupsOutcome {
         let available: [ASCBetaGroup]
         do {
             available = try await client.betaGroups(appID: context.app.appStoreConnectAppID)
@@ -286,7 +292,7 @@ public struct TestFlightAction: PostActionModule {
             }
             context.log("adding build to TestFlight group \(group.name)")
             do {
-                try await whileBuildSettles(context) { try await client.addBuild(build.id, toBetaGroup: group.id) }
+                try await whileBuildSettles(context, &unseenRetriesLeft) { try await client.addBuild(build.id, toBetaGroup: group.id) }
                 added.append(group.name)
             } catch {
                 let reason = Self.reason(error)
@@ -304,7 +310,9 @@ public struct TestFlightAction: PostActionModule {
     }
 
     /// Returns the locales it set, as words; nil when the repository has no What to Test files.
-    private func setWhatToTest(_ build: ASCBuild, client: any AppStoreConnectClient, context: PostActionContext) async throws -> String? {
+    private func setWhatToTest(
+        _ build: ASCBuild, client: any AppStoreConnectClient, context: PostActionContext, unseenRetriesLeft: inout Int
+    ) async throws -> String? {
         let project = context.projectDirectory == "." ? context.repository : "\(context.repository)/\(context.projectDirectory)"
         let directory = project + "/TestFlight"
         let prefix = "WhatToTest.", suffix = ".txt"
@@ -320,7 +328,7 @@ public struct TestFlightAction: PostActionModule {
             var text = try String(contentsOfFile: directory + "/" + file.name, encoding: .utf8)
             while text.last?.isNewline == true { text.removeLast() }
             context.log("setting What to Test for \(file.locale)")
-            try await whileBuildSettles(context) {
+            try await whileBuildSettles(context, &unseenRetriesLeft) {
                 try await client.setWhatToTest(buildID: build.id, locale: file.locale, text: text)
             }
         }

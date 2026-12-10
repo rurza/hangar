@@ -75,18 +75,12 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
     }
 
     func addBuild(_ buildID: String, toBetaGroup groupID: String) async throws {
-        let unseen = state.withLock {
-            $0.calls.append(.addBuild(buildID: buildID, groupID: groupID))
-            guard $0.unseenBuildRefusals > 0 else { return false }
-            $0.unseenBuildRefusals -= 1
-            return true
-        }
-        if unseen { throw Self.unseenBuild(buildID) }
+        try record(.addBuild(buildID: buildID, groupID: groupID), about: buildID)
         if let addBuildError { throw addBuildError }
     }
 
     func setWhatToTest(buildID: String, locale: String, text: String) async throws {
-        state.withLock { $0.calls.append(.setWhatToTest(buildID: buildID, locale: locale, text: text)) }
+        try record(.setWhatToTest(buildID: buildID, locale: locale, text: text), about: buildID)
     }
 
     func createBetaGroup(appID: String, name: String, internal isInternal: Bool) async throws -> ASCBetaGroup {
@@ -94,8 +88,19 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
     }
 
     func submitForBetaReview(buildID: String) async throws {
-        state.withLock { $0.calls.append(.submitForBetaReview(buildID: buildID)) }
+        try record(.submitForBetaReview(buildID: buildID), about: buildID)
         if let reviewError { throw reviewError }
+    }
+
+    /// Records a call about a build, refused as "no such build" while `unseenBuildRefusals` lasts.
+    private func record(_ call: Call, about buildID: String) throws {
+        let unseen = state.withLock {
+            $0.calls.append(call)
+            guard $0.unseenBuildRefusals > 0 else { return false }
+            $0.unseenBuildRefusals -= 1
+            return true
+        }
+        if unseen { throw Self.unseenBuild(buildID) }
     }
 }
 
@@ -348,6 +353,49 @@ private final class StageLog: Sendable {
         let output = try await fixture.run(settings, fixture.context(client: client)).get()
         #expect(client.calls.filter { $0 == .addBuild(buildID: "b1", groupID: "g1") }.count == TestFlightAction.unseenBuildRetries + 1)
         #expect(output.warnings == ["Groups: could not add the build to Website: There is no resource of type 'builds' with id 'b1'"])
+    }
+
+    @Test func everyCallAboutTheBuildIsAskedAgainEvery15sWhileAppStoreConnectDoesNotKnowIt() async throws {
+        let fixture = try Fixture()
+        try fixture.writeWhatToTest("WhatToTest.en-US.txt", "Try it")
+        let client = FakeAppStoreConnect(polls: [[build("b1", "VALID")]], unseenBuildRefusals: 2)
+        var settings = TestFlightSettings()
+        settings.submitForExternalReview = true
+        let output = try await fixture.run(settings, fixture.context(client: client)).get()
+        #expect(client.calls.filter { $0 == .setWhatToTest(buildID: "b1", locale: "en-US", text: "Try it") }.count == 3)
+        #expect(client.calls.filter { $0 == .submitForBetaReview(buildID: "b1") }.count == 1)
+        #expect(fixture.slept == .seconds(30))
+        #expect(output.warnings.isEmpty)
+    }
+
+    @Test func theBetaReviewIsSubmittedAgainWhileAppStoreConnectDoesNotKnowTheBuild() async throws {
+        let fixture = try Fixture()
+        let client = FakeAppStoreConnect(polls: [[build("b1", "VALID")]], unseenBuildRefusals: 1)
+        var settings = TestFlightSettings()
+        settings.whatToTest = false
+        settings.submitForExternalReview = true
+        let output = try await fixture.run(settings, fixture.context(client: client)).get()
+        #expect(client.calls.filter { $0 == .submitForBetaReview(buildID: "b1") }.count == 2)
+        #expect(fixture.slept == .seconds(15))
+        #expect(output.warnings.isEmpty)
+    }
+
+    @Test func theThreeMinutesOfWaitingForTheBuildAreSharedByTheWholeRun() async throws {
+        let fixture = try Fixture()
+        let client = FakeAppStoreConnect(
+            polls: [[build("b1", "VALID")]],
+            groups: [ASCBetaGroup(id: "g1", name: "Website", isInternal: false), ASCBetaGroup(id: "g2", name: "Friends", isInternal: false)],
+            unseenBuildRefusals: .max)
+        var settings = TestFlightSettings()
+        settings.groups = ["Website", "Friends"]
+        settings.whatToTest = false
+        settings.submitForExternalReview = true
+        let output = try await fixture.run(settings, fixture.context(client: client)).get()
+        #expect(fixture.slept == .seconds(180))
+        #expect(client.calls.filter { $0 == .addBuild(buildID: "b1", groupID: "g1") }.count == TestFlightAction.unseenBuildRetries + 1)
+        #expect(client.calls.filter { $0 == .addBuild(buildID: "b1", groupID: "g2") }.count == 1)
+        #expect(client.calls.filter { $0 == .submitForBetaReview(buildID: "b1") }.count == 1)
+        #expect(output.warnings.count == 3)
     }
 
     @Test func aFailedUploadMarksItsStageAndFails() async throws {
