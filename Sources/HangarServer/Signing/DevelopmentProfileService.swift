@@ -14,7 +14,8 @@ import Logging
 /// known residual: nothing records its owner). A listed ID that is not registered is missing ("not registered for this team — …"), except on macOS, where it is only a note:
 /// an unregistered macOS helper may sign with the certificate alone. Without a list (an older worker, or a guest
 /// that could not list them), it guesses: the app's App Store Connect bundle ID and every registered one of the
-/// archive's platform that continues it (`root.*`, `root-*`).
+/// archive's platform that continues it (`root.*`, `root-*`). Bundle IDs compare without regard to case, as Apple's
+/// do, but a listed ID's profile and any missing entry keep the spelling the guest listed.
 ///
 /// For each of those, it finds an active development profile of the platform's type that holds Hangar's signing
 /// certificate, and creates one only when there is none. It never reads or touches a distribution profile
@@ -66,9 +67,10 @@ public actor DevelopmentProfileService {
 
     /// Whether `identifier` is the app's: its own bundle ID, one under it (`root.widget`) or a sibling that continues
     /// it with a dash (`root-Dock`, as an embedded helper app's often is). A longer name that merely starts with it
-    /// (`rootX`, `root2`) is another app's.
+    /// (`rootX`, `root2`) is another app's. Case does not count, as it does not for Apple's bundle IDs.
     static func isOwn(_ identifier: String, root: String) -> Bool {
-        identifier == root || identifier.hasPrefix(root + ".") || identifier.hasPrefix(root + "-")
+        let identifier = identifier.lowercased(), root = root.lowercased()
+        return identifier == root || identifier.hasPrefix(root + ".") || identifier.hasPrefix(root + "-")
     }
 
     /// The owner of `identifier`: the one whose root is its longest match by `isOwn`; nil when none matches.
@@ -94,7 +96,7 @@ public actor DevelopmentProfileService {
     public func provision(
         app: App, platform: Platform, useServerIdentity: Bool, bundleIDs: [String]? = nil
     ) async -> JobProvisioning {
-        let listed = bundleIDs.map { Array(Set($0)).sorted() }.flatMap { $0.isEmpty ? nil : $0 }
+        let listed = bundleIDs.map(Self.distinct).flatMap { $0.isEmpty ? nil : $0 }
         let key = "\(app.id.uuidString)/\(Self.profileType(platform).rawValue)/\(useServerIdentity)/"
             + (listed?.joined(separator: ",") ?? "guess")
         if let running = inFlight[key] { return await running.value }
@@ -105,6 +107,12 @@ public actor DevelopmentProfileService {
         let result = await task.value
         inFlight[key] = nil
         return result
+    }
+
+    /// `identifiers` sorted, with IDs that differ only in case kept once, in the spelling that sorts first.
+    static func distinct(_ identifiers: [String]) -> [String] {
+        var seen: Set<String> = []
+        return identifiers.sorted().filter { seen.insert($0.lowercased()).inserted }
     }
 
     private func lookUp(app: App, platform: Platform, useServerIdentity: Bool, listed: [String]?) async -> JobProvisioning {
@@ -179,8 +187,12 @@ public actor DevelopmentProfileService {
                     logger.warning(
                         "refused \(app.slug)’s request for a development profile for \(identifier): it belongs to \(owner.name)",
                         metadata: ["app": "\(app.slug)"])
-                } else if let bundleID = registered.first(where: { $0.identifier == identifier }) {
-                    found.append(bundleID)
+                } else if let bundleID = registered.first(where: {
+                    $0.identifier.lowercased() == identifier.lowercased()
+                }) {
+                    // The listed spelling stays: the guest's build settings name profiles by it, case and all.
+                    found.append(
+                        ASCBundleIdentifier(id: bundleID.id, identifier: identifier, platform: bundleID.platform))
                 } else if platform == .macOS {
                     result.notes.append("no development profile for \(identifier): \(Self.unregisteredReason)")
                 } else {

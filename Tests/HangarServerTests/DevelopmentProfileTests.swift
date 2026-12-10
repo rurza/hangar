@@ -409,6 +409,52 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         #expect(result.missing.isEmpty)
     }
 
+    @Test func aNestedAppsIDInAnotherCaseIsStillRefused() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = [
+            ASCBundleIdentifier(id: "A1", identifier: "com.acme", platform: "IOS"),
+            ASCBundleIdentifier(id: "P1", identifier: "com.acme.pro", platform: "IOS"),
+            ASCBundleIdentifier(id: "P2", identifier: "com.acme.Pro.widget", platform: "IOS"),
+        ]
+        let apps = [
+            ASCApp(id: "1", name: "Acme", bundleID: "com.acme"), ASCApp(id: "2", name: "Acme Pro", bundleID: "com.acme.pro"),
+        ]
+        let acme = App(id: UUID(), slug: "acme", name: "Acme", repoURL: "r", appStoreConnectAppID: "1", createdAt: Self.now)
+        let pro = App(id: UUID(), slug: "acme-pro", name: "Acme Pro", repoURL: "r", appStoreConnectAppID: "2", createdAt: Self.now)
+        let asc = ProvisioningASC(state, apps: apps)
+        let result = await service(asc, developmentKey: Self.developmentKey, knownApps: [acme, pro]).provision(
+            app: acme, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme", "com.acme.Pro.widget"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme"])
+        #expect(result.missing == [MissingProfile(bundleID: "com.acme.Pro.widget", reason: "belongs to Acme Pro")])
+        #expect(result.developmentKey == nil)
+        #expect(!asc.state.withLock { $0.calls }.contains("create P2"))
+    }
+
+    @Test func aListedIDInAnotherCaseGetsTheRegisteredIDsProfileUnderTheListedSpelling() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        state.profiles = [Self.profile("B2")]
+        let result = await service(ProvisioningASC(state, apps: Self.legiloAndBatFi)).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.Legilo", "com.acme.legilo.Widget"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.Legilo", "com.acme.legilo.Widget"])
+        #expect(result.profiles.last?.uuid == "EXISTING-B2")
+        #expect(result.missing.isEmpty)
+    }
+
+    @Test func listedIDsThatDifferOnlyInCaseAreOne() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let asc = ProvisioningASC(state, apps: Self.legiloAndBatFi)
+        let result = await service(asc).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.legilo.widget", "com.acme.legilo.Widget", "com.acme.legilo"])
+        // One spelling stays (the first in sorted order), and no variant is reported missing.
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo", "com.acme.legilo.Widget"])
+        #expect(result.missing.isEmpty)
+        #expect(asc.state.withLock { $0.calls }.filter { $0 == "create B2" }.count == 1)
+    }
+
     @Test func aBundleIDIsValidOnlyAsLettersDigitsDotsAndDashes() {
         #expect(JobProvisioningRequest.isValidBundleID("com.acme.legilo-dock2"))
         #expect(!JobProvisioningRequest.isValidBundleID(""))
