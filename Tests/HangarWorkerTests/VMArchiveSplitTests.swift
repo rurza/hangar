@@ -1,9 +1,32 @@
 import Foundation
 import HangarCore
+import Logging
 import Synchronization
 import Testing
 
 @testable import HangarWorker
+
+/// Every message logged through a `RecordingLogHandler`, for tests that check what a job logged.
+final class LogRecord: Sendable {
+    let messages = Mutex<[(level: Logger.Level, message: String)]>([])
+
+    var logger: Logger { Logger(label: "test") { _ in RecordingLogHandler(record: self) } }
+}
+
+struct RecordingLogHandler: LogHandler {
+    let record: LogRecord
+    var metadata: Logger.Metadata = [:]
+    var logLevel: Logger.Level = .trace
+
+    subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+        get { metadata[key] }
+        set { metadata[key] = newValue }
+    }
+
+    func log(event: LogEvent) {
+        record.messages.withLock { $0.append((event.level, event.message.description)) }
+    }
+}
 
 /// Leaves what `tar` would when the host copies a path out of the VM (`GuestSSH.fetch`), and an `.ipa` for an export.
 final class FetchingRunner: ProcessRunner {
@@ -215,10 +238,27 @@ final class FetchingRunner: ProcessRunner {
             }
         }
         defer { setup.cleanUp() }
-        let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        let log = LogRecord()
+        var jobRunner = setup.jobRunner()
+        jobRunner.logger = log.logger
+        let result = await jobRunner.run(Self.archive(), cancelled: { false }, stopReason: { nil })
         #expect(result.status == .succeeded, "\(result)")
         #expect(setup.connection.provisioningRequests.count == 1)
         #expect(Self.replies(setup).count == 1)
+        let warnings = log.messages.withLock { $0 }.filter { $0.level == .warning }.map(\.message)
+        #expect(warnings.contains("ignored a second request for development profiles from the build VM"))
+    }
+
+    @Test func aRequestAfterTheSessionEndedIsNotCalledASecondRequest() {
+        let log = LogRecord()
+        let connection = FakeTokenConnection()
+        let relay = GuestProvisioningRelay(
+            jobID: UUID(), isArchive: true, useServerIdentity: true, connection: connection,
+            logger: log.logger)
+        relay.cancel()
+        relay.handle(Self.request)
+        #expect(log.messages.withLock { $0 }.isEmpty)
+        #expect(connection.provisioningRequests.isEmpty)
     }
 
     @Test func aServerErrorIsSentBackAsAFailure() async throws {

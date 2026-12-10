@@ -43,7 +43,8 @@ public struct VMJobRunner: JobRunning {
     /// Nil when VM jobs may run; checked again before every job.
     private let readiness: @Sendable () -> String?
     private let appStoreConnectFactory: JobRunner.AppStoreConnectFactory
-    private let logger = Logger(label: "app.hangar.worker.vm")
+    /// Settable so tests can read what a job logged.
+    var logger = Logger(label: "app.hangar.worker.vm")
 
     public init(
         host: VMHost, connection: any ServerConnection & JobTokenIssuing, serverURL: URL, identity: VMIdentityStore,

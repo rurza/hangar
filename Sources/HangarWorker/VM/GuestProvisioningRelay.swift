@@ -48,13 +48,20 @@ final class GuestProvisioningRelay: Sendable {
     /// The guest asked for its archive's development profiles.
     func handle(_ request: GuestProvisioningRequest) {
         let metadata: Logger.Metadata = ["job": "\(jobID)"]
-        let first = state.withLock { state -> Bool in
-            guard !state.asked, !state.cancelled else { return false }
+        enum Turn { case first, again, cancelled }
+        let turn = state.withLock { state -> Turn in
+            if state.cancelled { return .cancelled }
+            if state.asked { return .again }
             state.asked = true
-            return true
+            return .first
         }
-        guard first else {
+        switch turn {
+        case .first: break
+        case .again:
             logger.warning("ignored a second request for development profiles from the build VM", metadata: metadata)
+            return
+        case .cancelled:
+            // The session has ended; nobody waits for an answer.
             return
         }
         guard isArchive else {
