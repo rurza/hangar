@@ -110,7 +110,9 @@ platform, minus the IDs that belong to another app:
 - **When the development key comes** *(owner's call, 2026-12-10)*: only when a profile is missing for one of this
   app's own IDs (its root, `root.*` or `root-*`), and never when the list also holds a refused ID. Otherwise a build
   could summon the key by listing a made-up ID, or use it to have Xcode create the profile the server just refused.
-  Without the key, the archive goes on and fails at Xcode, with every reason already in the log.
+  Without the key, an iOS-family archive with anything missing fails the archive step before `xcodebuild archive`,
+  naming every missing ID and its reason; a macOS archive goes on, since its targets may sign with the certificate
+  alone. *(Builder's call 10 in the plan.)*
 - Everything else works as today: reuse an active profile holding Hangar's certificate, create one otherwise,
   log each created profile on the server and in the archive's log.
 
