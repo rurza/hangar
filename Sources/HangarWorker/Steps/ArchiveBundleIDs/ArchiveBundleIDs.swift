@@ -87,6 +87,17 @@ enum ArchiveBundleIDs {
         workflow: Workflow, action: WorkflowAction, repository: String, developerDir: String,
         environment: [String: String], runner: any ProcessRunner
     ) async throws -> Result<[String], ListingFailure> {
+        var skipped: [String] = []
+        return try await list(
+            workflow: workflow, action: action, repository: repository, developerDir: developerDir,
+            environment: environment, runner: runner, skipped: &skipped)
+    }
+
+    /// `list`, naming each dependency left out because it could not be followed in `skipped` ("<target>: <why>").
+    static func list(
+        workflow: Workflow, action: WorkflowAction, repository: String, developerDir: String,
+        environment: [String: String], runner: any ProcessRunner, skipped: inout [String]
+    ) async throws -> Result<[String], ListingFailure> {
         guard workflow.project != nil || workflow.workspace != nil else {
             return .failure(ListingFailure(reason: "the workflow names no project or workspace"))
         }
@@ -96,7 +107,7 @@ enum ArchiveBundleIDs {
             guard let scheme = try XcodeScheme.find(named: action.scheme, workflow: workflow, repository: repository)
             else { return .failure(ListingFailure(reason: "the scheme \(action.scheme) has no scheme file")) }
             configuration = scheme.archiveConfiguration
-            targets = try ProjectGraph.closure(of: scheme.targets, repository: repository)
+            targets = try ProjectGraph.closure(of: scheme.targets, repository: repository, skipped: &skipped)
         } catch let error as ProjectGraph.Unreadable {
             return .failure(ListingFailure(reason: error.description))
         } catch {

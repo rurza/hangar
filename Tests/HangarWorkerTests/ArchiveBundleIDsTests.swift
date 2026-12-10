@@ -39,6 +39,12 @@ import Testing
     /// `Unrelated`, which `list` must never ask about.
     static func shapeRunner() -> RecordingProcessRunner {
         let runner = RecordingProcessRunner()
+        scriptShapeSettings(runner)
+        return runner
+    }
+
+    /// `shapeRunner()`'s answers, scripted into `runner`.
+    static func scriptShapeSettings(_ runner: RecordingProcessRunner) {
         runner.script(
             { isSettings($0, project: "/Shape.xcodeproj") },
             lines: [
@@ -54,7 +60,6 @@ import Testing
         runner.script(
             { isSettings($0, project: "/Kit.xcodeproj") },
             lines: ["[" + entry("KitHelper", "xpc-service", "com.acme.shape.kithelper") + "]"])
-        return runner
     }
 
     static func list(
@@ -117,6 +122,23 @@ import Testing
         #expect(direct.targets.map(\.name) == ["Shape Dock", "Shape Widget", "KitHelper"])
         let closure = try ProjectGraph.closure(of: scheme.targets, repository: checkout)
         #expect(closure.map(\.name).sorted() == ["Shape", "Shape Dock", "Shape Widget", "ShapeKit"])
+    }
+
+    @Test func theListingNamesTheDependenciesItLeftOut() async throws {
+        let checkout = try Self.checkout()
+        let pbxproj = checkout + "/Shape.xcodeproj/project.pbxproj"
+        let text = try String(contentsOfFile: pbxproj, encoding: .utf8)
+        try text.replacingOccurrences(of: "path = Kit.xcodeproj;", with: "path = ../../Elsewhere/Kit.xcodeproj;")
+            .write(toFile: pbxproj, atomically: true, encoding: .utf8)
+
+        var skipped: [String] = []
+        let listed = try await ArchiveBundleIDs.list(
+            workflow: Self.projectWorkflow, action: Self.action, repository: checkout, developerDir: Self.developerDir,
+            environment: [:], runner: Self.shapeRunner(), skipped: &skipped)
+        #expect(listed == .success(["com.acme.shape", "com.acme.shape-Dock", "com.acme.shape.widget"]))
+        #expect(skipped.count == 1)
+        #expect(skipped.first?.hasPrefix("KitHelper: ") == true)
+        #expect(skipped.first?.hasSuffix("is outside the checkout") == true)
     }
 
     @Test func aProjectReferenceWithAnotherSourceTreeIsSkippedWithAReason() throws {
@@ -285,8 +307,10 @@ import Testing
 
     /// A checkout whose scheme `Shape` archives an app that depends on `count` app extensions, each a target of the
     /// project, with settings scripted to match: `count + 1` signed bundle IDs.
-    static func extensionsProject(count: Int) throws -> (checkout: String, runner: RecordingProcessRunner) {
-        let checkout = TestScratch.directory("extensions").path
+    static func extensionsProject(
+        count: Int, in checkout: String = TestScratch.directory("extensions").path,
+        runner: RecordingProcessRunner = RecordingProcessRunner()
+    ) throws -> (checkout: String, runner: RecordingProcessRunner) {
         let project = checkout + "/Shape.xcodeproj"
         let schemes = project + "/xcshareddata/xcschemes"
         try FileManager.default.createDirectory(atPath: schemes, withIntermediateDirectories: true)
@@ -329,7 +353,6 @@ import Testing
         </Scheme>
         """.write(toFile: schemes + "/Shape.xcscheme", atomically: true, encoding: .utf8)
 
-        let runner = RecordingProcessRunner()
         let entries =
             [entry("Shape", "application", "com.acme.shape")]
             + (1...count).map { entry("Extension \($0)", "app-extension", "com.acme.shape.extension\($0)") }
