@@ -129,9 +129,14 @@ public struct HTTPServerConnection: ServerConnection, JobTokenIssuing {
     }
 
     public func provisioning(jobID: UUID, _ request: JobProvisioningRequest) async throws -> JobProvisioning {
-        let (data, _) = try await send("POST", "jobs/\(jobID.uuidString)/provisioning", body: request)
+        // Creating up to 64 profiles on App Store Connect can outlast the default 60 seconds.
+        let (data, _) = try await send(
+            "POST", "jobs/\(jobID.uuidString)/provisioning", body: request, timeout: Self.provisioningTimeout)
         return try JSONCoding.decoder.decode(JobProvisioning.self, from: data)
     }
+
+    /// How long the server may take to answer a provisioning request.
+    static let provisioningTimeout: TimeInterval = 300
 
     // MARK: - Plumbing
 
