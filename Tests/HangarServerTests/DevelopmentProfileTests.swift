@@ -468,6 +468,69 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         }
     }
 
+    /// A VM archive's setup with `bundleIDs` registered for the team, the server's key and identity stored.
+    private func provisioningSetup(_ bundleIDs: [String]) async throws -> (WorkerAPITests.Setup, Job) {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = bundleIDs.enumerated().map { index, identifier in
+            ASCBundleIdentifier(id: "B\(index + 1)", identifier: identifier, platform: "UNIVERSAL")
+        }
+        let asc = ProvisioningASC(state)
+        let setup = try await WorkerAPITests.Setup(workflow: "ci", appStoreConnectFactory: { _ in asc })
+        let server = setup.fixture.server
+        try setup.fixture.storeASCKey(keyID: "ADMIN1", issuerID: "issuer", privateKey: "ADMIN-PEM")
+        try server.signing.repository.save(
+            JobSigningIdentity(p12: Data("p12".utf8), password: "pw"), info: DevelopmentProfileServiceTests.identity)
+        try server.machines.updateReport(id: setup.machine.id, report: vmReport(), seenAt: WorkerAPITests.t0)
+        return (setup, try archiveJob(setup))
+    }
+
+    @Test func aListedRequestIsAnsweredForItsList() async throws {
+        let (setup, archive) = try await provisioningSetup(["com.acme.legilo", "com.acme.legilo-dock"])
+        try await setup.fixture.test { client in
+            try await client.execute(
+                uri: "/api/v1/worker/jobs/\(archive.id.uuidString)/provisioning", method: .post, headers: setup.auth,
+                body: try body(JobProvisioningRequest(bundleIDs: ["com.acme.legilo-dock"]))
+            ) { response throws in
+                #expect(response.status == .ok)
+                let result = try decode(JobProvisioning.self, response)
+                #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo-dock"], "\(result.missing)")
+            }
+        }
+    }
+
+    @Test func anOversizedOrInvalidListIsRefused() async throws {
+        let (setup, archive) = try await provisioningSetup(["com.acme.legilo"])
+        let oversized = (0...JobProvisioningRequest.maximumBundleIDs).map { "com.acme.legilo.e\($0)" }
+        #expect(oversized.count == 65)
+        try await setup.fixture.test { client in
+            for list in [oversized, ["com.acme.$(X)"]] {
+                try await client.execute(
+                    uri: "/api/v1/worker/jobs/\(archive.id.uuidString)/provisioning", method: .post, headers: setup.auth,
+                    body: try body(JobProvisioningRequest(bundleIDs: list))
+                ) { response throws in
+                    #expect(response.status == .badRequest)
+                    #expect(try decode(APIError.self, response).code == "invalid_bundle_ids")
+                }
+            }
+        }
+    }
+
+    @Test func anOlderWorkersRequestWithoutAListGetsTheGuess() async throws {
+        let (setup, archive) = try await provisioningSetup(["com.acme.legilo", "com.acme.legilo-dock"])
+        try await setup.fixture.test { client in
+            try await client.execute(
+                uri: "/api/v1/worker/jobs/\(archive.id.uuidString)/provisioning", method: .post, headers: setup.auth,
+                body: ByteBuffer(string: #"{"useServerIdentity":true}"#)
+            ) { response throws in
+                #expect(response.status == .ok)
+                let result = try decode(JobProvisioning.self, response)
+                #expect(
+                    result.profiles.map(\.bundleID).sorted() == ["com.acme.legilo", "com.acme.legilo-dock"],
+                    "\(result.missing)")
+            }
+        }
+    }
+
     @Test func aHostMacAndAJobTokenAreRefused() async throws {
         let setup = try await WorkerAPITests.Setup(workflow: "ci")
         let server = setup.fixture.server
