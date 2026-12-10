@@ -131,8 +131,8 @@ public struct AppStoreConnectKey: Codable, Equatable, Sendable, CustomStringConv
     public var debugDescription: String { description }
 }
 
-/// `POST /api/v1/worker/jobs/{id}/provisioning`: a VM Mac's host asks, with its machine token, what its guest needs
-/// to sign the archive without any App Store Connect key of the server's.
+/// `POST /api/v1/worker/jobs/{id}/provisioning`: a VM Mac's host relays its guest's request, mid-job and with its
+/// machine token, for what the guest needs to sign the archive without any App Store Connect key of the server's.
 public struct JobProvisioningRequest: Codable, Equatable, Sendable {
     /// At most this many bundle IDs in one request.
     public static let maximumBundleIDs = 64
@@ -196,8 +196,8 @@ public struct MissingProfile: Codable, Equatable, Sendable {
 
 /// What a VM archive's guest signs with. With `missing` empty the guest signs manually with `profiles`. Otherwise
 /// the optional development key (Settings › App Store Connect, Developer role) comes too, and the guest's
-/// `-allowProvisioningUpdates` uses it; without one an iOS-family archive fails before its VM boots. The server's
-/// own key is never in it.
+/// `-allowProvisioningUpdates` uses it; without one an iOS-family archive fails its archive step in the guest, before
+/// `xcodebuild archive`. The server's own key is never in it.
 public struct JobProvisioning: Codable, Equatable, Sendable {
     public var profiles: [JobProvisioningProfile]
     public var missing: [MissingProfile]

@@ -276,9 +276,7 @@ struct ImmediateClock: Clock {
         guestCopy.appStoreConnectKey = nil
         #expect(bundle.assignment == guestCopy)
         #expect(!bundleLine.contains("ADMIN"))
-        #expect(bundle.signing?.profiles.map(\.bundleID) == ["com.acme.demo"])
-        #expect(bundle.signing?.developmentKey == nil)
-        #expect(setup.connection.provisioningRequests == [JobProvisioningRequest(useServerIdentity: false)])
+        #expect(!bundleLine.contains("\"signing\""))
         #expect(bundle.serverURL == URL(string: "http://127.0.0.1:8787")!)
         #expect(bundle.identity == GuestIdentity(p12: Data("p12".utf8), password: "pw"))
         #expect(bundle.vmNote?.hasPrefix("VM: restored slot 0's saved state") == true)

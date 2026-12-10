@@ -82,11 +82,22 @@ final class FetchingRunner: ProcessRunner {
         }
     }
 
-    /// The guest answers the bundle with a hand-off, as `run-job` does for an archive that got through post-xcodebuild.
+    static let request = GuestProvisioningRequest(platform: .iOS, bundleIDs: ["com.acme.demo"])
+
+    /// The guest asks for its development profiles once it has the bundle, then hands off when the answer comes, as
+    /// `run-job` does for an archive that got through post-xcodebuild.
     static func handingOff(_ session: FakeGuestSession, _ line: String) {
-        guard line.hasPrefix("{") else { return }
-        session.print(GuestJobRunner.outcomeLine(.handOff(handOff)))
-        session.end(0)
+        if line.hasPrefix("{") {
+            session.print(GuestJobRunner.provisioningLine(request))
+        } else if line.hasPrefix("provisioning ") {
+            session.print(GuestJobRunner.outcomeLine(.handOff(handOff)))
+            session.end(0)
+        }
+    }
+
+    /// The lines the host sent after the bundle that answer a provisioning request.
+    static func replies(_ setup: Setup) -> [String] {
+        (setup.launcher.sessions.first?.sent ?? []).filter { $0.hasPrefix("provisioning") }
     }
 
     static func archive() -> JobAssignment {
@@ -150,21 +161,36 @@ final class FetchingRunner: ProcessRunner {
         #expect(!setup.runner.commands.contains { $0.arguments.last?.contains("tar -xf -") == true })
     }
 
-    @Test func aMissingIOSProfileWithoutADevelopmentKeyFailsBeforeTheVMStarts() async throws {
+    @Test func theHostRelaysTheGuestsListAndAnswersOnItsStandardInput() async throws {
         let setup = try Setup()
         defer { setup.cleanUp() }
-        setup.connection.provisioningAnswer.withLock {
-            $0 = .success(JobProvisioning(missing: [MissingProfile(bundleID: "com.acme.demo", reason: "the bundle ID is not registered for this team")]))
-        }
         let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
-        #expect(result.status == .failed)
-        #expect(result.failureReason?.contains("com.acme.demo: the bundle ID is not registered for this team") == true)
-        #expect(result.failureReason?.contains("Settings › App Store Connect") == true)
-        #expect(setup.engine.machines.isEmpty)
-        #expect(setup.connection.issued.isEmpty)
+
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(setup.connection.provisioningRequests == [
+            JobProvisioningRequest(useServerIdentity: true, bundleIDs: ["com.acme.demo"]),
+        ])
+        let sent = try #require(setup.launcher.sessions.first?.sent)
+        let bundleLine = try #require(sent.first)
+        #expect(!bundleLine.contains("\"signing\""))
+        #expect(!bundleLine.contains("ADMIN"))
+        let reply = try #require(Self.replies(setup).first)
+        #expect(reply.hasPrefix("provisioning "))
+        let answer = try setup.connection.provisioningAnswer.withLock { try $0.get() }
+        #expect(GuestControl(line: reply) == .provisioning(answer))
     }
 
-    @Test func aMissingProfileWithTheDevelopmentKeyGoesToTheGuestWithIt() async throws {
+    @Test func aWorkersOwnIdentityAsksWithoutTheServers() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        try VMIdentityStore(dataDirectory: setup.fixture.root).save(p12: Data("own".utf8), password: SensitiveText("pw"))
+        _ = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(setup.connection.provisioningRequests == [
+            JobProvisioningRequest(useServerIdentity: false, bundleIDs: ["com.acme.demo"]),
+        ])
+    }
+
+    @Test func theDevelopmentKeyReachesTheGuestOnlyInTheReply() async throws {
         let setup = try Setup()
         defer { setup.cleanUp() }
         let key = AppStoreConnectKey(keyID: "DEV1", issuerID: "issuer", privateKey: "DEVPEM")
@@ -173,17 +199,95 @@ final class FetchingRunner: ProcessRunner {
         }
         _ = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
         let bundleLine = try #require(setup.launcher.sessions.first?.sent.first)
-        let bundle = try JSONCoding.decoder.decode(GuestJobBundle.self, from: Data(bundleLine.utf8))
-        #expect(bundle.signing?.developmentKey == key)
-        #expect(!bundleLine.contains("ADMIN"))
-        #expect(setup.connection.provisioningRequests == [JobProvisioningRequest(useServerIdentity: true)])
+        #expect(!bundleLine.contains("DEV1") && !bundleLine.contains("DEVPEM"))
+        let reply = try #require(Self.replies(setup).first)
+        #expect(reply.contains("DEV1") && reply.contains("DEVPEM"))
     }
 
-    @Test func aMacArchiveWithAMissingProfileStillRuns() {
-        let provisioning = JobProvisioning(missing: [MissingProfile(bundleID: "com.acme.mac", reason: "r")])
-        #expect(VMJobRunner.signingProblem(provisioning, platform: .macOS) == nil)
-        #expect(VMJobRunner.signingProblem(provisioning, platform: .iOS) != nil)
-        #expect(VMJobRunner.signingProblem(JobProvisioning(), platform: .iOS) == nil)
+    @Test func aSecondRequestIsIgnored() async throws {
+        let setup = try Setup { session, line in
+            if line.hasPrefix("{") {
+                session.print(GuestJobRunner.provisioningLine(VMArchiveSplitTests.request))
+                session.print(GuestJobRunner.provisioningLine(VMArchiveSplitTests.request))
+            } else if line.hasPrefix("provisioning ") {
+                session.print(GuestJobRunner.outcomeLine(.handOff(VMArchiveSplitTests.handOff)))
+                session.end(0)
+            }
+        }
+        defer { setup.cleanUp() }
+        let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(setup.connection.provisioningRequests.count == 1)
+        #expect(Self.replies(setup).count == 1)
+    }
+
+    @Test func aServerErrorIsSentBackAsAFailure() async throws {
+        let setup = try Setup { session, line in
+            if line.hasPrefix("{") {
+                session.print(GuestJobRunner.provisioningLine(VMArchiveSplitTests.request))
+            } else if line.hasPrefix("provisioning-failed ") {
+                session.print(GuestJobRunner.resultLine(JobResult(status: .failed, failureReason: String(line.dropFirst(20)))))
+                session.end(0)
+            }
+        }
+        defer { setup.cleanUp() }
+        setup.connection.provisioningAnswer.withLock { $0 = .failure(.status(503, method: "POST", path: "/api/v1/worker/jobs/x/provisioning")) }
+        let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        let reply = try #require(Self.replies(setup).first)
+        #expect(reply.hasPrefix("provisioning-failed could not ask Hangar for this archive's development profiles:"))
+        #expect(result.status == .failed)
+    }
+
+    @Test func onlyAnArchiveGetsDevelopmentProfiles() async throws {
+        let setup = try Setup { session, line in
+            if line.hasPrefix("{") {
+                session.print(GuestJobRunner.provisioningLine(VMArchiveSplitTests.request))
+            } else if line.hasPrefix("provisioning") {
+                session.print(GuestJobRunner.resultLine(JobResult(status: .failed, failureReason: line)))
+                session.end(0)
+            }
+        }
+        defer { setup.cleanUp() }
+        var assignment = Self.archive()
+        assignment.job.action.kind = .test
+        _ = await setup.jobRunner().run(assignment, cancelled: { false }, stopReason: { nil })
+        #expect(Self.replies(setup) == ["provisioning-failed only an archive gets development profiles"])
+        #expect(setup.connection.provisioningRequests.isEmpty)
+    }
+
+    @Test func nothingIsAskedBeforeTheVMBoots() async throws {
+        let setup = try Setup { session, line in
+            guard line.hasPrefix("{") else { return }
+            session.print(GuestJobRunner.resultLine(JobResult(status: .succeeded)))
+            session.end(0)
+        }
+        defer { setup.cleanUp() }
+        let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.status == .succeeded)
+        #expect(setup.connection.provisioningRequests.isEmpty)
+    }
+
+    /// The host no longer fails an iOS archive before boot: the guest gets the answer and fails its archive step with
+    /// `GuestSigning.problem`'s reason, which becomes the job's.
+    @Test func aMissingIOSProfileWithoutAKeyFailsInTheGuestWithItsReason() async throws {
+        let answer = JobProvisioning(missing: [MissingProfile(bundleID: "com.acme.demo", reason: "the bundle ID is not registered for this team")])
+        let setup = try Setup { session, line in
+            if line.hasPrefix("{") {
+                session.print(GuestJobRunner.provisioningLine(VMArchiveSplitTests.request))
+            } else if case .provisioning(let received)? = GuestControl(line: line),
+                let problem = JobRunner.GuestSigning.problem(received, platform: .iOS)
+            {
+                session.print(GuestJobRunner.resultLine(JobResult(status: .failed, failureReason: problem)))
+                session.end(0)
+            }
+        }
+        defer { setup.cleanUp() }
+        setup.connection.provisioningAnswer.withLock { $0 = .success(answer) }
+        let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(!setup.engine.machines.isEmpty)
+        #expect(result.status == .failed)
+        #expect(result.failureReason == JobRunner.GuestSigning.problem(answer, platform: .iOS))
+        #expect(result.failureReason?.contains("com.acme.demo: the bundle ID is not registered for this team") == true)
     }
 }
 

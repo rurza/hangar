@@ -12,9 +12,10 @@ import Synchronization
 /// artifacts and result itself. The host reports only a failure the guest could not: a VM that did not come up, a
 /// guest that vanished, a timeout it did not answer.
 ///
-/// An archive is split (`JobRunner+VM`): the guest archives with the development profiles the server provides and
-/// hands off after `post-xcodebuild`; the host copies the archive out, deletes the VM, and runs the export and the
-/// post-actions itself with the server's App Store Connect key, which never enters the guest.
+/// An archive is split (`JobRunner+VM`): the guest asks for the development profiles of the bundle IDs it signs
+/// (the host relays the request, `GuestProvisioningRelay`), archives with them, and hands off after `post-xcodebuild`;
+/// the host copies the archive out, deletes the VM, and runs the export and the post-actions itself with the server's
+/// App Store Connect key, which never enters the guest.
 public struct VMJobRunner: JobRunning {
     /// How long a cancelled guest gets to report its result before its VM is stopped anyway.
     public var cancelGrace: Duration = .seconds(60)
@@ -115,26 +116,11 @@ public struct VMJobRunner: JobRunning {
             return await fail(jobID, "Hangar sent no signing certificate for this VM archive: create or import one in Settings › Signing")
         }
         // The server's App Store Connect key stays on this host, for the export; the guest's copy has none. The guest
-        // signs with the server's development profiles, or the development key only when one is missing.
+        // asks for its development profiles mid-job, once it knows the bundle IDs its archive signs; the host relays it.
         let hostAssignment = assignment
         assignment.appStoreConnectKey = nil
-        var signing: JobRunner.GuestSigning?
-        if assignment.job.action.kind == .archive {
-            guard hostAssignment.appStoreConnectKey != nil else {
-                return await fail(jobID, "Hangar sent no App Store Connect key for this archive's export: set it in Settings › App Store Connect")
-            }
-            do {
-                let provisioning = try await connection.provisioning(
-                    jobID: jobID, JobProvisioningRequest(useServerIdentity: ownIdentity == nil))
-                if let problem = Self.signingProblem(provisioning, platform: assignment.job.action.platform) {
-                    return await fail(jobID, problem)
-                }
-                signing = JobRunner.GuestSigning(
-                    profiles: provisioning.profiles, developmentKey: provisioning.developmentKey,
-                    missing: provisioning.missing, notes: provisioning.notes, teamID: provisioning.teamID)
-            } catch {
-                return await fail(jobID, "could not ask Hangar for this archive's development profiles: \(error)")
-            }
+        if assignment.job.action.kind == .archive, hostAssignment.appStoreConnectKey == nil {
+            return await fail(jobID, "Hangar sent no App Store Connect key for this archive's export: set it in Settings › App Store Connect")
         }
         // A slot can be held for a minute while its state is saved again; the job waits for it.
         var acquired = slots.acquire()
@@ -171,7 +157,7 @@ public struct VMJobRunner: JobRunning {
             try await handOver(to: vm, image: image, slot: slot, user: user)
             let ran = await runGuest(
                 assignment, vm: vm, image: image, user: user, relayPort: port, token: token!, identity: guestIdentity,
-                signing: signing, cancelled: cancelled, stopReason: stopReason)
+                useServerIdentity: ownIdentity == nil, cancelled: cancelled, stopReason: stopReason)
             if case .handedOff(let handOff) = ran {
                 // Copied out while the VM still runs; nothing of the guest's runs on this Mac.
                 outcome = await collect(
@@ -278,14 +264,6 @@ public struct VMJobRunner: JobRunning {
             clock: host.clock, appStoreConnectFactory: appStoreConnectFactory)
     }
 
-    /// Why an archive cannot start: a profile is missing and there is no development key. A macOS app that needs no
-    /// profile signs with the certificate alone, so for macOS a missing one is only logged.
-    static func signingProblem(_ provisioning: JobProvisioning, platform: Platform) -> String? {
-        guard !provisioning.missing.isEmpty, provisioning.developmentKey == nil, platform != .macOS else { return nil }
-        let reasons = provisioning.missing.map { "\($0.bundleID): \($0.reason)" }.joined(separator: "; ")
-        return "Hangar has no development profile for this archive (\(reasons)), and no development key to let Xcode make one: fix that, or add a development key in Settings › App Store Connect"
-    }
-
     /// Copies the guest's archive, result bundle, TestFlight notes and full log to `layout`. The paths come from the
     /// guest, so each must look like what it says it is before anything is copied.
     func collect(
@@ -323,11 +301,12 @@ public struct VMJobRunner: JobRunning {
         return String(base.prefix(50)) + "-vm\(slot)"
     }
 
-    /// Starts `run-job` over SSH with the relay forwarded, sends the bundle, then watches for a cancel, the timeout
-    /// and the VM stopping.
+    /// Starts `run-job` over SSH with the relay forwarded, sends the bundle, relays the guest's one request for
+    /// development profiles (`useServerIdentity` false when the guest signs with this worker's own identity), then
+    /// watches for a cancel, the timeout and the VM stopping.
     func runGuest(
         _ assignment: JobAssignment, vm: RunningVM, image: VMImage, user: String, relayPort: UInt16, token: String,
-        identity: GuestIdentity?, signing: JobRunner.GuestSigning? = nil, cancelled: @escaping @Sendable () -> Bool,
+        identity: GuestIdentity?, useServerIdentity: Bool = true, cancelled: @escaping @Sendable () -> Bool,
         stopReason: @escaping @Sendable () -> String?
     ) async -> Outcome {
         let jobID = assignment.job.id
@@ -337,6 +316,11 @@ public struct VMJobRunner: JobRunning {
             extraOptions: ["-R", "127.0.0.1:\(Self.guestServerPort):127.0.0.1:\(relayPort)"])
         let reported = Mutex<JobResult?>(nil)
         let handedOff = Mutex<ArchiveHandOff?>(nil)
+        let provisioning = GuestProvisioningRelay(
+            jobID: jobID, isArchive: assignment.job.action.kind == .archive, useServerIdentity: useServerIdentity,
+            connection: connection, logger: logger)
+        // An answer still on its way when the session ends is dropped.
+        defer { provisioning.cancel() }
         let session: any GuestSession
         do {
             session = try sessions.launch(command) { [logger] line in
@@ -344,6 +328,8 @@ public struct VMJobRunner: JobRunning {
                     reported.withLock { $0 = result }
                 } else if let handOff = GuestJobRunner.parseHandOff(line) {
                     handedOff.withLock { $0 = handOff }
+                } else if let request = GuestJobRunner.parseProvisioningRequest(line) {
+                    provisioning.handle(request)
                 } else {
                     logger.info("guest: \(line)", metadata: ["job": "\(jobID)"])
                 }
@@ -351,10 +337,11 @@ public struct VMJobRunner: JobRunning {
         } catch {
             return .hostFailure("could not start the job in its VM: \(error)")
         }
+        provisioning.attach(session)
         let bundle = GuestJobBundle(
             assignment: assignment, token: token,
             serverURL: URL(string: "http://127.0.0.1:\(Self.guestServerPort)")!, identity: identity,
-            vmNote: "VM: \(vm.note) on \(host.machineName)", machineName: "\(host.machineName) (VM)", signing: signing)
+            vmNote: "VM: \(vm.note) on \(host.machineName)", machineName: "\(host.machineName) (VM)")
         guard let line = try? JSONCoding.encoder.encode(bundle) else { return .hostFailure("could not encode the job for its VM") }
         session.send(SensitiveText(String(decoding: line, as: UTF8.self)))
 

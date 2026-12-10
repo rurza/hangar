@@ -18,16 +18,13 @@ public struct GuestJobBundle: Codable, Equatable, Sendable {
     public var vmNote: String?
     /// The host's name, for failure reasons ("rurzobuk-max (VM)").
     public var machineName: String
-    /// How an archive signs for development: the server's profiles, or the development key when one is missing.
-    public var signing: JobRunner.GuestSigning?
     /// An archive stops after `post-xcodebuild` and hands off; the host exports it. False only for a host too old to.
     public var handsOffArchive: Bool
 
     public init(
         assignment: JobAssignment, token: String, serverURL: URL, identity: GuestIdentity?, vmNote: String?,
-        machineName: String, signing: JobRunner.GuestSigning? = nil, handsOffArchive: Bool = true
+        machineName: String, handsOffArchive: Bool = true
     ) {
-        self.signing = signing
         self.handsOffArchive = handsOffArchive
         self.assignment = assignment
         self.token = token
