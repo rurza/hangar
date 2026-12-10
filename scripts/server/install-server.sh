@@ -98,13 +98,20 @@ if [ ! -x "$WORKER_BIN_DIR/hangar-worker" ]; then
 fi
 # VM builds need the virtualization entitlement, which any signature carries. Signed before it is hashed or
 # copied, so the SHA-256 the server announces and the self-update compares is the signed binary's.
-# A Developer ID identity, when this Mac has one, keeps the worker's identity the same across updates, so macOS
-# asks once for its Local Network access (the VMs' SSH) instead of after every update, as it does for an ad hoc
-# signature. HANGAR_WORKER_SIGNING_IDENTITY picks another identity; "-" forces ad hoc.
+# A certificate identity keeps the worker's designated requirement the same across updates, so macOS asks once for
+# its Local Network access (the VMs' SSH) instead of after every update, as it does for an ad hoc signature, whose
+# requirement is its hash. A Developer ID Application identity is preferred; else an Apple Development one, which
+# every developer Mac has and whose requirement (its certificate's name) survives renewing the certificate. Each
+# list is sorted so the same Mac always picks the same identity. HANGAR_WORKER_SIGNING_IDENTITY picks another
+# identity; "-" forces ad hoc.
 WORKER_SIGNING_IDENTITY="${HANGAR_WORKER_SIGNING_IDENTITY:-}"
 if [ -z "$WORKER_SIGNING_IDENTITY" ]; then
-    WORKER_SIGNING_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
-        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)
+    VALID_IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+    for KIND in "Developer ID Application" "Apple Development"; do
+        WORKER_SIGNING_IDENTITY=$(printf '%s\n' "$VALID_IDENTITIES" \
+            | sed -n "s/.*\"\($KIND: [^\"]*\)\".*/\1/p" | sort | head -n 1)
+        [ -n "$WORKER_SIGNING_IDENTITY" ] && break
+    done
 fi
 if [ -n "$WORKER_SIGNING_IDENTITY" ] && [ "$WORKER_SIGNING_IDENTITY" != "-" ] \
     && codesign --force --sign "$WORKER_SIGNING_IDENTITY" --identifier app.hangar.worker --timestamp=none \
@@ -113,7 +120,8 @@ if [ -n "$WORKER_SIGNING_IDENTITY" ] && [ "$WORKER_SIGNING_IDENTITY" != "-" ] \
 else
     codesign --force --sign - --identifier app.hangar.worker \
         --entitlements "$ROOT/scripts/worker/hangar-worker.entitlements" "$WORKER_BIN_DIR/hangar-worker"
-    echo "Signed hangar-worker ad hoc (macOS asks again for Local Network access after each update)"
+    echo "Signed hangar-worker ad hoc (macOS asks again for Local Network access after each update;" \
+        "set HANGAR_WORKER_SIGNING_IDENTITY to a code signing identity from 'security find-identity -v -p codesigning')"
 fi
 as_installer install -S -m 755 "$WORKER_BIN_DIR/hangar-worker" "$INSTALL_DIR/hangar-worker"
 if [ -x "$BIN_DIR/hangar" ]; then
