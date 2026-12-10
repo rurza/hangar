@@ -134,11 +134,34 @@ public struct AppStoreConnectKey: Codable, Equatable, Sendable, CustomStringConv
 /// `POST /api/v1/worker/jobs/{id}/provisioning`: a VM Mac's host asks, with its machine token, what its guest needs
 /// to sign the archive without any App Store Connect key of the server's.
 public struct JobProvisioningRequest: Codable, Equatable, Sendable {
+    /// At most this many bundle IDs in one request.
+    public static let maximumBundleIDs = 64
+
     /// False when the host gives the guest its own identity (`vm identity import`): Hangar's profiles hold Hangar's
     /// certificate, not that one, so none are looked up.
     public var useServerIdentity: Bool
+    /// The bundle IDs the archive signs, as Xcode resolved them in the guest. Nil (a body without it, as an older
+    /// worker sends) when they could not be listed: the server then guesses them from the app's bundle ID.
+    public var bundleIDs: [String]?
 
-    public init(useServerIdentity: Bool = true) { self.useServerIdentity = useServerIdentity }
+    public init(useServerIdentity: Bool = true, bundleIDs: [String]? = nil) {
+        self.useServerIdentity = useServerIdentity
+        self.bundleIDs = bundleIDs
+    }
+
+    /// Whether `identifier` can be a bundle ID: 1–255 ASCII letters, digits, `.` and `-`. An unresolved build
+    /// setting (`$(…)`) is not.
+    public static func isValidBundleID(_ identifier: String) -> Bool {
+        (1...255).contains(identifier.utf8.count)
+            && identifier.utf8.allSatisfy { byte in
+                switch byte {
+                case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+                    UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "-"):
+                    true
+                default: false
+                }
+            }
+    }
 }
 
 /// A development provisioning profile for one bundle ID of the app, with the server's signing certificate in it.

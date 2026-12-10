@@ -246,6 +246,92 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         #expect(result.developmentKey == Self.developmentKey)
         #expect(asc.state.withLock { $0.calls }.isEmpty)
     }
+
+    static let unregistered = "not registered for this team — register it in Certificates, Identifiers & Profiles"
+
+    @Test func aListedRequestGetsProfilesOnlyForTheListedRegisteredIDs() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let asc = ProvisioningASC(state)
+        let result = await service(asc).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.legilo.widget", "com.acme.legilo", "com.acme.legilo"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo", "com.acme.legilo.widget"])
+        #expect(result.missing.isEmpty)
+    }
+
+    @Test func anUnregisteredListedIDIsMissingAndBringsTheDevelopmentKey() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let asc = ProvisioningASC(state)
+        let result = await service(asc, developmentKey: Self.developmentKey).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.legilo", "com.acme.legilo.intents"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo"])
+        #expect(result.missing == [MissingProfile(bundleID: "com.acme.legilo.intents", reason: Self.unregistered)])
+        #expect(result.developmentKey == Self.developmentKey)
+    }
+
+    @Test func onMacOSAnUnregisteredListedIDIsOnlyANote() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let asc = ProvisioningASC(state)
+        let result = await service(asc, developmentKey: Self.developmentKey).provision(
+            app: Self.app, platform: .macOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.legilo", "com.acme.legilo-dock"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo"])
+        #expect(result.missing.isEmpty)
+        #expect(result.developmentKey == nil)
+        #expect(result.notes.contains("no development profile for com.acme.legilo-dock: \(Self.unregistered)"))
+    }
+
+    @Test func aMissingIDOutsideTheAppDoesNotBringTheKey() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let asc = ProvisioningASC(state)
+        let result = await service(asc, developmentKey: Self.developmentKey).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme.legilo", "org.other.thing"])
+        #expect(result.profiles.map(\.bundleID) == ["com.acme.legilo"])
+        #expect(result.missing.map(\.bundleID) == ["org.other.thing"])
+        #expect(result.developmentKey == nil)
+    }
+
+    @Test func aWholeRequestFailureOfAListedRequestStillBringsTheKey() async {
+        let result = await service(ProvisioningASC(), credentials: nil, developmentKey: Self.developmentKey).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true, bundleIDs: ["org.other.thing"])
+        #expect(result.missing.first?.reason == "Hangar has no App Store Connect key")
+        #expect(result.developmentKey == Self.developmentKey)
+    }
+
+    @Test func requestsWithDifferentListsDoNotShareAnAnswer() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        let service = service(ProvisioningASC(state))
+        async let one = service.provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true, bundleIDs: ["com.acme.legilo"])
+        async let two = service.provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.legilo", "com.acme.legilo.widget"])
+        let (first, second) = await (one, two)
+        #expect(first.profiles.map(\.bundleID) == ["com.acme.legilo"])
+        #expect(second.profiles.map(\.bundleID) == ["com.acme.legilo", "com.acme.legilo.widget"])
+    }
+
+    @Test func aBundleIDIsValidOnlyAsLettersDigitsDotsAndDashes() {
+        #expect(JobProvisioningRequest.isValidBundleID("com.acme.legilo-dock2"))
+        #expect(!JobProvisioningRequest.isValidBundleID(""))
+        #expect(!JobProvisioningRequest.isValidBundleID("$(PRODUCT_BUNDLE_IDENTIFIER)"))
+        #expect(!JobProvisioningRequest.isValidBundleID("com.acme.légilo"))
+        #expect(!JobProvisioningRequest.isValidBundleID("com.acme_legilo"))
+        #expect(JobProvisioningRequest.isValidBundleID(String(repeating: "a", count: 255)))
+        #expect(!JobProvisioningRequest.isValidBundleID(String(repeating: "a", count: 256)))
+        #expect(JobProvisioningRequest.maximumBundleIDs == 64)
+    }
+
+    @Test func aRequestWithoutAListDecodesAsTheGuess() throws {
+        let request = try JSONDecoder().decode(JobProvisioningRequest.self, from: Data(#"{"useServerIdentity":true}"#.utf8))
+        #expect(request.bundleIDs == nil)
+    }
 }
 
 @Suite(.timeLimit(.minutes(1))) struct ProvisioningRouteTests {

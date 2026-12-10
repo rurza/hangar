@@ -6,14 +6,23 @@ import Logging
 /// The development profiles a VM archive's guest signs with, so that no App Store Connect key enters the guest
 /// (VM builds design, *Signing*; security review 2026-11-06, C1).
 ///
-/// For the app's own bundle IDs (its App Store Connect bundle ID and every registered one under it, `<id>.*`, of the
-/// archive's platform), the server finds an active development profile of the platform's type that holds Hangar's
-/// signing certificate, and creates one only when there is none. It never reads or touches a distribution profile
-/// (`ASCDevelopmentProfileType` has no such case), never a bundle ID outside the app's, and logs every profile it
-/// creates. What it cannot provide is listed as missing, with the reason; the optional development key then comes
-/// along for the guest's `-allowProvisioningUpdates`.
+/// Which bundle IDs it answers for depends on the request. With a list (the IDs the archive signs, as Xcode resolved
+/// them in the guest), it answers for each listed ID registered for the team on the archive's platform; a listed ID
+/// that is not registered is missing ("not registered for this team — …"), except on macOS, where it is only a note:
+/// an unregistered macOS helper may sign with the certificate alone. Without a list (an older worker, or a guest
+/// that could not list them), it guesses: the app's App Store Connect bundle ID and every registered one of the
+/// archive's platform that continues it (`root.*`, `root-*`).
 ///
-/// Requests for the same app and profile type share one lookup, so two VM slots never create two profiles at once.
+/// For each of those, it finds an active development profile of the platform's type that holds Hangar's signing
+/// certificate, and creates one only when there is none. It never reads or touches a distribution profile
+/// (`ASCDevelopmentProfileType` has no such case) and logs every profile it creates. What it cannot provide is
+/// listed as missing, with the reason. The optional development key then comes along for the guest's
+/// `-allowProvisioningUpdates` when the whole request failed (no key, no certificate, App Store Connect
+/// unreachable…), when the guess left anything missing, or, for a listed request, when a missing ID is one of the
+/// app's own (`root`, `root.*`, `root-*`): listing a made-up ID of someone else's does not summon it.
+///
+/// Requests for the same app, profile type and list share one lookup, so two VM slots never create two profiles at
+/// once, and two different lists never share an answer.
 public actor DevelopmentProfileService {
     /// A profile expiring sooner than this counts as missing: a long archive must not outlive it.
     static let minimumValidity: TimeInterval = 86_400
@@ -55,27 +64,37 @@ public actor DevelopmentProfileService {
         identifier == root || identifier.hasPrefix(root + ".") || identifier.hasPrefix(root + "-")
     }
 
-    /// What the guest of `app`'s archive for `platform` signs with. Never throws: what fails becomes `missing`.
-    public func provision(app: App, platform: Platform, useServerIdentity: Bool) async -> JobProvisioning {
-        let key = "\(app.id.uuidString)/\(Self.profileType(platform).rawValue)/\(useServerIdentity)"
+    /// What the guest of `app`'s archive for `platform` signs with, for `bundleIDs` (nil or empty: guessed by name).
+    /// Never throws: what fails becomes `missing`.
+    public func provision(
+        app: App, platform: Platform, useServerIdentity: Bool, bundleIDs: [String]? = nil
+    ) async -> JobProvisioning {
+        let listed = bundleIDs.map { Array(Set($0)).sorted() }.flatMap { $0.isEmpty ? nil : $0 }
+        let key = "\(app.id.uuidString)/\(Self.profileType(platform).rawValue)/\(useServerIdentity)/"
+            + (listed?.joined(separator: ",") ?? "guess")
         if let running = inFlight[key] { return await running.value }
-        let task = Task { await self.lookUp(app: app, platform: platform, useServerIdentity: useServerIdentity) }
+        let task = Task {
+            await self.lookUp(app: app, platform: platform, useServerIdentity: useServerIdentity, listed: listed)
+        }
         inFlight[key] = task
         let result = await task.value
         inFlight[key] = nil
         return result
     }
 
-    private func lookUp(app: App, platform: Platform, useServerIdentity: Bool) async -> JobProvisioning {
+    private func lookUp(app: App, platform: Platform, useServerIdentity: Bool, listed: [String]?) async -> JobProvisioning {
         var result: JobProvisioning
+        let keyMayCome: Bool
         do {
-            result = try await profiles(app: app, platform: platform, useServerIdentity: useServerIdentity)
+            (result, keyMayCome) = try await profiles(
+                app: app, platform: platform, useServerIdentity: useServerIdentity, listed: listed)
         } catch {
             result = JobProvisioning(missing: [
                 MissingProfile(bundleID: app.name, reason: "App Store Connect could not be asked: \(Self.reason(error))")
             ])
+            keyMayCome = true
         }
-        if !result.missing.isEmpty {
+        if keyMayCome {
             do {
                 result.developmentKey = try developmentKey()
             } catch {
@@ -85,9 +104,14 @@ public actor DevelopmentProfileService {
         return result
     }
 
-    private func profiles(app: App, platform: Platform, useServerIdentity: Bool) async throws -> JobProvisioning {
-        func allMissing(_ reason: String) -> JobProvisioning {
-            JobProvisioning(missing: [MissingProfile(bundleID: app.name, reason: reason)])
+    static let unregisteredReason = "not registered for this team — register it in Certificates, Identifiers & Profiles"
+
+    /// The answer, and whether the development key may come with it.
+    private func profiles(
+        app: App, platform: Platform, useServerIdentity: Bool, listed: [String]?
+    ) async throws -> (JobProvisioning, keyMayCome: Bool) {
+        func allMissing(_ reason: String) -> (JobProvisioning, keyMayCome: Bool) {
+            (JobProvisioning(missing: [MissingProfile(bundleID: app.name, reason: reason)]), true)
         }
         guard useServerIdentity else {
             return allMissing("this Mac signs VM archives with its own identity, which Hangar’s profiles do not hold")
@@ -110,17 +134,50 @@ public actor DevelopmentProfileService {
             return allMissing("App Store Connect has no app \(app.appStoreConnectAppID) for \(app.name)")
         }
         let type = Self.profileType(platform)
-        let bundleIDs = try await client.bundleIdentifiers()
-            .filter { Self.isOwn($0.identifier, root: root) && type.bundleIDPlatforms.contains($0.platform) }
-            .sorted { $0.identifier < $1.identifier }
-        guard !bundleIDs.isEmpty else {
-            return JobProvisioning(missing: [MissingProfile(bundleID: root, reason: "the bundle ID is not registered for this team")])
+        let registered = try await client.bundleIdentifiers().filter { type.bundleIDPlatforms.contains($0.platform) }
+        var result = JobProvisioning(teamID: identity.teamID)
+        let bundleIDs: [ASCBundleIdentifier]
+        if let listed {
+            var found: [ASCBundleIdentifier] = []
+            for identifier in listed {
+                if let bundleID = registered.first(where: { $0.identifier == identifier }) {
+                    found.append(bundleID)
+                } else if platform == .macOS {
+                    result.notes.append("no development profile for \(identifier): \(Self.unregisteredReason)")
+                } else {
+                    result.missing.append(MissingProfile(bundleID: identifier, reason: Self.unregisteredReason))
+                }
+            }
+            bundleIDs = found
+        } else {
+            bundleIDs = registered.filter { Self.isOwn($0.identifier, root: root) }.sorted { $0.identifier < $1.identifier }
+            guard !bundleIDs.isEmpty else {
+                return (
+                    JobProvisioning(missing: [MissingProfile(bundleID: root, reason: "the bundle ID is not registered for this team")]),
+                    true
+                )
+            }
         }
+        try await provide(
+            bundleIDs, type: type, certificateID: certificateID, client: client, app: app, into: &result)
+        let keyMayCome =
+            listed == nil
+            ? !result.missing.isEmpty
+            : result.missing.contains { Self.isOwn($0.bundleID, root: root) }
+        result.missing.sort { $0.bundleID < $1.bundleID }
+        return (result, keyMayCome)
+    }
+
+    /// Reuses an active development profile with Hangar's certificate for each of `bundleIDs`, or creates one.
+    private func provide(
+        _ bundleIDs: [ASCBundleIdentifier], type: ASCDevelopmentProfileType, certificateID: String,
+        client: any AppStoreConnectClient, app: App, into result: inout JobProvisioning
+    ) async throws {
+        guard !bundleIDs.isEmpty else { return }
         let cutoff = now().addingTimeInterval(Self.minimumValidity)
         let existing = try await client.developmentProfiles(type: type).filter {
             $0.certificateIDs.contains(certificateID) && ($0.expirationDate.map { $0 > cutoff } ?? true)
         }
-        var result = JobProvisioning(teamID: identity.teamID)
         var devices: [String]?
         for bundleID in bundleIDs {
             if let profile = existing.first(where: { $0.bundleIDResourceID == bundleID.id }) {
@@ -142,7 +199,6 @@ public actor DevelopmentProfileService {
                     bundleID: bundleID.identifier, reason: "could not create its development profile: \(Self.reason(error))"))
             }
         }
-        return result
     }
 
     /// "Hangar Development com.acme.app 2026-11-06": profile names are unique per team, hence the date.
