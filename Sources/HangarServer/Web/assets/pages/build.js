@@ -255,7 +255,7 @@ export async function buildPage(params, context) {
     log.updateJobs(build.jobs);
   }
 
-  const log = logPanel(build.jobs, context);
+  const log = logPanel(build.jobs, context, live);
 
   context.onCleanup(events((event) => {
     if (event.type === 'build' && event.build?.id === build.id) apply(event.build);
@@ -382,13 +382,19 @@ function jobCardView(initial, { machines, live, signal }) {
   return { element, update };
 }
 
+/** Puts the step's duration in `element`, ticking while the step runs; leaves it empty before the step starts. */
+function stepTime(element, step, job, live) {
+  if (!step?.startedAt) return element;
+  if (step.finishedAt) element.textContent = duration(step.startedAt, step.finishedAt);
+  // A step left running by a job that ended (a lost worker, say) stops at the job's end instead of ticking on.
+  else if (isTerminal(job.status)) element.textContent = duration(step.startedAt, job.finishedAt ?? step.startedAt);
+  else live(element, () => duration(step.startedAt));
+  return element;
+}
+
 function stepRow(step, job, live) {
   const status = stepDisplayStatus(step, job);
-  const time = h('span', { class: 'step-duration' });
-  if (step.startedAt && step.finishedAt) time.textContent = duration(step.startedAt, step.finishedAt);
-  // A step left running by a job that ended (a lost worker, say) stops at the job's end instead of ticking on.
-  else if (step.startedAt && isTerminal(job.status)) time.textContent = duration(step.startedAt, job.finishedAt ?? step.startedAt);
-  else if (step.startedAt) live(time, () => duration(step.startedAt));
+  const time = stepTime(h('span', { class: 'step-duration' }), step, job, live);
   const detail = stepDetail(step, job);
   const stages = stepStages(step, job);
   return h('li', { class: ['step', `step-row-${status}`] },
@@ -418,7 +424,7 @@ const RENDER_LIMIT = 4000;
  * the others closed), errors and warnings counted with links that jump to each in turn, a filter for just those,
  * a search, and a link to download the log. Follows new lines while scrolled to the bottom.
  */
-function logPanel(initialJobs, context) {
+function logPanel(initialJobs, context, live) {
   let jobs = initialJobs;
   let selectedJob = jobs[0]?.id ?? null;
   let stop = null;
@@ -561,16 +567,20 @@ function logPanel(initialJobs, context) {
     const entry = section(name);
     const step = model.byName[name];
     const status = stepStatus(name);
+    const job = selectedJobValue();
+    const record = job?.steps?.find((candidate) => candidate.name === name);
     const shown = filtering() ? visibleLines(step, { issuesOnly, query }).filter((line) => line.kind !== 'task').length : null;
-    const signature = [status, step.errors, step.warnings, step.lines.length, shown].join('|');
+    const signature = [status, step.errors, step.warnings, shown === null ? '' : step.lines.length, shown,
+      record?.startedAt, record?.finishedAt, job?.status, job?.finishedAt].join('|');
     if (signature === entry.signature) return;
     entry.signature = signature;
     replaceChildren(entry.counts,
       step.errors ? h('span', { class: 'log-badge log-badge-error' }, countLabel(step.errors, 'error')) : null,
       step.warnings ? h('span', { class: 'log-badge log-badge-warning' }, countLabel(step.warnings, 'warning')) : null,
-      h('span', { class: 'log-step-lines' }, shown === null
-        ? countLabel(step.lines.length + step.dropped, 'line')
-        : `${shown} of ${step.lines.length + step.dropped}`));
+      // While filtering, how many lines match; otherwise how long the step took.
+      shown === null
+        ? stepTime(h('span', { class: 'log-step-time' }), record, job, live)
+        : h('span', { class: 'log-step-lines' }, `${shown} of ${countLabel(step.lines.length + step.dropped, 'line')}`));
     replaceChildren(entry.summary,
       stepIcon(status),
       h('span', { class: 'log-step-name' }, stepLabel(name)),
