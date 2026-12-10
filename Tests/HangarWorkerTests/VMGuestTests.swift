@@ -100,6 +100,98 @@ import Testing
         #expect(GuestControl(line: "anything else") == nil)
     }
 
+    static let answer = JobProvisioning(
+        profiles: [
+            JobProvisioningProfile(bundleID: "com.acme.app", name: "Hangar com.acme.app", uuid: "AB-12", isMac: false, content: Data([1, 2, 3]))
+        ],
+        missing: [MissingProfile(bundleID: "com.other.widget", reason: "belongs to Other")],
+        developmentKey: AppStoreConnectKey(keyID: "K1", issuerID: "I1", privateKey: "-----BEGIN PRIVATE KEY-----\nsecret\n-----END"),
+        notes: ["created development profile Hangar com.acme.app"], teamID: "TEAM1")
+
+    @Test func provisioningLinesRoundTrip() throws {
+        for request in [
+            GuestProvisioningRequest(platform: .iOS, bundleIDs: ["com.acme.app", "com.acme.app.widget"]),
+            GuestProvisioningRequest(platform: .macOS, bundleIDs: nil),
+        ] {
+            let line = GuestJobRunner.provisioningLine(request)
+            #expect(line.hasPrefix("hangar-provisioning {"))
+            #expect(!line.contains("\n"))
+            #expect(GuestJobRunner.parseProvisioningRequest(line) == request)
+        }
+        #expect(!GuestJobRunner.provisioningLine(GuestProvisioningRequest(platform: .iOS, bundleIDs: nil)).contains("bundleIDs"))
+        #expect(GuestJobRunner.parseProvisioningRequest("hangar-result {}") == nil)
+
+        let reply = GuestControl.provisioning(Self.answer).line
+        #expect(reply.hasPrefix("provisioning {"))
+        #expect(!reply.contains("\n"))
+        #expect(GuestControl(line: reply) == .provisioning(Self.answer))
+        #expect(GuestControl(line: GuestControl.provisioningFailed("a\nb").line) == .provisioningFailed("a b"))
+        #expect(GuestControl.provisioningFailed("no key").line == "provisioning-failed no key")
+        // A reply the guest cannot read ends the wait rather than leaving it to the timeout, without echoing the line.
+        guard case .provisioningFailed(let reason) = GuestControl(line: "provisioning {not json secret") else {
+            Issue.record("an unreadable reply was not a failure")
+            return
+        }
+        #expect(!reason.contains("secret"))
+        // The development key never shows in a description of the reply.
+        for described in [String(describing: GuestControl.provisioning(Self.answer)), String(reflecting: GuestControl.provisioning(Self.answer)),
+                          String(describing: GuestProvisioningReply.answer(Self.answer))] {
+            #expect(!described.contains("secret"))
+        }
+    }
+
+    @Test func aReplyThatCameFirstIsReturnedAtOnce() async {
+        let reader = GuestControlReader()
+        reader.apply(.provisioning(Self.answer))
+        reader.apply(.provisioningFailed("too late"))
+        #expect(await reader.provisioningReply() == .answer(Self.answer))
+        let failed = GuestControlReader()
+        failed.apply(.provisioningFailed("no development key"))
+        failed.apply(.provisioning(Self.answer))
+        #expect(await failed.provisioningReply() == .failed("no development key"))
+        let cancelled = GuestControlReader()
+        cancelled.apply(.cancel(reason: "stop"))
+        #expect(await cancelled.provisioningReply() == .cancelled)
+    }
+
+    @Test func aCancelOrAVanishedHostEndsTheWait() async {
+        for end in [{ (reader: GuestControlReader) in reader.apply(.cancel(reason: "stop")) }, { $0.hostGone() }] {
+            // The reader says when the waiter is parked, so the cancel lands on a suspended wait.
+            let (parked, signal) = AsyncStream.makeStream(of: Void.self)
+            let reader = GuestControlReader(onWait: { signal.yield() })
+            let waiting = Task { await reader.provisioningReply() }
+            var iterator = parked.makeAsyncIterator()
+            await iterator.next()
+            end(reader)
+            #expect(await waiting.value == .cancelled)
+        }
+    }
+
+    @Test func aLargeReplyArrivesWholeThroughThePipe() async throws {
+        let content = Data((0..<16 * 1024).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        var answer = Self.answer
+        answer.profiles = (0..<64).map {
+            JobProvisioningProfile(bundleID: "com.acme.app.ext\($0)", name: "Hangar \($0)", uuid: "UUID-\($0)", isMac: false, content: content)
+        }
+        let pipe = Pipe()
+        let bundle = GuestJobBundle(
+            assignment: WorkerLoopTests.assignment(), token: "hgj_t", serverURL: URL(string: "http://127.0.0.1:8787")!,
+            identity: nil, vmNote: nil, machineName: "mini (VM)")
+        let bundleLine = try JSONCoding.encoder.encode(bundle) + Data("\n".utf8)
+        let replyLine = Data((GuestControl.provisioning(answer).line + "\n").utf8)
+        #expect(replyLine.count > 1_000_000)
+        let writer = pipe.fileHandleForWriting
+        // The pipe holds far less than the reply: write from another thread while the reader drains it.
+        let written = Task.detached {
+            try writer.write(contentsOf: bundleLine)
+            try writer.write(contentsOf: replyLine)
+        }
+        let reader = GuestControlReader()
+        #expect(try reader.readBundle(from: pipe.fileHandleForReading) == bundle)
+        #expect(await reader.provisioningReply() == .answer(answer))
+        try await written.value
+    }
+
     @Test func theResultLineIsWhatTheHostParses() {
         let result = JobResult(status: .failed, failureReason: "archive failed", outputs: ["x": "y"])
         let line = GuestJobRunner.resultLine(result)
