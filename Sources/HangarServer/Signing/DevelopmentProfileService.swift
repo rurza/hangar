@@ -48,9 +48,11 @@ public actor DevelopmentProfileService {
         }
     }
 
-    /// Whether `identifier` is the app's: its own bundle ID or one under it.
+    /// Whether `identifier` is the app's: its own bundle ID, one under it (`root.widget`) or a sibling that continues
+    /// it with a dash (`root-Dock`, as an embedded helper app's often is). A longer name that merely starts with it
+    /// (`rootX`, `root2`) is another app's.
     static func isOwn(_ identifier: String, root: String) -> Bool {
-        identifier == root || identifier.hasPrefix(root + ".")
+        identifier == root || identifier.hasPrefix(root + ".") || identifier.hasPrefix(root + "-")
     }
 
     /// What the guest of `app`'s archive for `platform` signs with. Never throws: what fails becomes `missing`.

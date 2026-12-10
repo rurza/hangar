@@ -174,6 +174,24 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         #expect(asc.state.withLock { $0.created.map(\.devices) } == [["MAC1"], ["MAC1"]])
     }
 
+    @Test func aSiblingThatContinuesTheBundleIDWithADashIsTheApps() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = [
+            ASCBundleIdentifier(id: "B1", identifier: "com.acme.legilo", platform: "MAC_OS"),
+            ASCBundleIdentifier(id: "B2", identifier: "com.acme.legilo-dock", platform: "MAC_OS"),
+            ASCBundleIdentifier(id: "B3", identifier: "com.acme.legilo-widget.extension", platform: "MAC_OS"),
+            // Not the app's: a mere textual prefix.
+            ASCBundleIdentifier(id: "B4", identifier: "com.acme.legiloX", platform: "MAC_OS"),
+            ASCBundleIdentifier(id: "B5", identifier: "com.acme.legilo2", platform: "MAC_OS"),
+            ASCBundleIdentifier(id: "B6", identifier: "com.acme.legilo_dock", platform: "MAC_OS"),
+        ]
+        let asc = ProvisioningASC(state)
+        let result = await service(asc).provision(app: Self.app, platform: .macOS, useServerIdentity: true)
+        #expect(result.profiles.map(\.bundleID) == [
+            "com.acme.legilo", "com.acme.legilo-dock", "com.acme.legilo-widget.extension",
+        ])
+    }
+
     @Test func aProfileThatCannotBeCreatedIsMissingAndBringsTheDevelopmentKey() async {
         var state = ProvisioningASC.State()
         state.bundleIDs = Self.bundles()
