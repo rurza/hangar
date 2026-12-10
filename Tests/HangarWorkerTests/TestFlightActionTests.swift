@@ -113,8 +113,9 @@ private final class StageLog: Sendable {
         let directory: String
         let layout: WorkspaceLayout
         let runner = RecordingProcessRunner()
-        let clock = TestClock()
-        let start: TestClock<Duration>.Instant
+        /// Sleeps return at once and move `now` on by the time slept, so a test never waits for real.
+        let clock = Clocks.ImmediateClock<Duration>()
+        let start: Clocks.ImmediateClock<Duration>.Instant
         let log = LineSink()
 
         init() throws {
@@ -140,19 +141,12 @@ private final class StageLog: Sendable {
                 clock: clock, log: log.append, reportStages: reportStages)
         }
 
-        /// Runs the action while a ticker moves the test clock forward until it finishes.
         func run(_ settings: TestFlightSettings, _ context: PostActionContext) async -> Result<PostActionOutput, any Error> {
-            let task = Task { try await TestFlightAction(settings: settings).run(context) }
-            let ticker = Task {
-                while !Task.isCancelled {
-                    await clock.advance(by: .seconds(1))
-                    try? await Task.sleep(for: .milliseconds(1))
-                }
-            }
-            let result = await task.result
-            ticker.cancel()
-            return result
+            do { return .success(try await TestFlightAction(settings: settings).run(context)) } catch { return .failure(error) }
         }
+
+        /// How long the action slept on the clock.
+        var slept: Duration { start.duration(to: clock.now) }
 
         func writeWhatToTest(_ name: String, _ text: String, in project: String = "repo") throws {
             let folder = directory + "/" + project + "/TestFlight"
@@ -178,8 +172,8 @@ private final class StageLog: Sendable {
 
         #expect(client.pollCount == 3)
         #expect(client.calls.first == .builds(appID: "1234", version: "311"))
-        // Two 30 s sleeps (the ticker may overshoot by a second or so while the action re-arms its sleep).
-        #expect(fixture.start.duration(to: fixture.clock.now) >= .seconds(60))
+        // Two 30 s sleeps.
+        #expect(fixture.slept == .seconds(60))
         #expect(output.summary == "Build 311 (iOS) is VALID in TestFlight; groups: Internal")
         #expect(output.outputs == ["testflight.buildID": "b1", "testflight.processingState": "VALID"])
         #expect(client.calls.contains(.addBuild(buildID: "b1", groupID: "g1")))
