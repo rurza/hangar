@@ -4,7 +4,7 @@
 
 **Goal:** A VM archive gets development profiles for exactly the bundle IDs Xcode says it signs, fetched mid-job through the host, with another app's IDs refused and unregistered ones reported.
 
-**Architecture:** In the archive step, after package resolution, the guest asks `xcodebuild -showBuildSettings -json archive` for the signed bundles, prints one `hangar-provisioning` line, and waits on standard input for the host's `provisioning` reply (or `cancel`). The host relays the list to `POST /worker/jobs/{id}/provisioning` with its machine token. The server intersects the list with the team's registered IDs, refuses IDs whose longest matching root belongs to another app, and sends the development key only for a missing ID of this app's own and never alongside a refusal. A request without a list keeps today's guess by name.
+**Architecture:** In the archive step, after package resolution, the guest works out the archive's targets (the scheme's archive entries plus their dependencies, read from the project files) and asks Xcode for each one's resolved bundle ID and product type, prints one `hangar-provisioning` line, and waits on standard input for the host's `provisioning` reply (or `cancel`). The host relays the list to `POST /worker/jobs/{id}/provisioning` with its machine token. The server intersects the list with the team's registered IDs, refuses IDs whose longest matching root belongs to another app, and sends the development key only for a missing ID of this app's own and never alongside a refusal. A request without a list keeps today's guess by name.
 
 **Tech Stack:** Swift 6 (strict concurrency), Hummingbird 2, Swift Testing, `HangarAppStoreConnect` fakes, `RecordingProcessRunner`/`FakeGuestSession` fakes.
 
@@ -12,7 +12,7 @@
 
 ## Builder's calls (the spec left these open)
 
-1. **Xcode invocation:** `xcodebuild -showBuildSettings -json archive` with the archive's own container, `-scheme`, `-destination <platform's generic destination>`, `-derivedDataPath`, `-disableAutomaticPackageResolution` and the archive's (secret-free) environment; no `-xcconfig`, since Hangar's only xcconfig sets signing and is written after the list.
+1. **How the list is made:** Xcode's scheme-level settings name only the scheme's direct targets (checked on NepTunes, Xcode 27.2), so the target closure is computed structurally. The scheme's `buildForArchiving` entries are read from its `.xcscheme` (shared, then user; for a workspace, its own, then its projects'), and `PBXTargetDependency` is walked transitively in each `project.pbxproj`, including cross-project proxies to `.xcodeproj` files inside the checkout. Package products are skipped, and so is a reference outside the checkout. `project.pbxproj` is read with `PropertyListSerialization`, which parses the same OpenStep text that `plutil -convert json` does, without a process. Settings come from one `xcodebuild -showBuildSettings -json -project <p> -target <t>… -configuration <scheme's archive configuration> -disableAutomaticPackageResolution` per project, with the archive's (secret-free) environment, no `-sdk` (each target keeps its own SDK) and no `-xcconfig`. If the multi-target call fails, it is retried once per target. A scheme without a `.xcscheme` file (auto-created by Xcode) falls back to the guess.
 2. **Product-type filter:** keep `com.apple.product-type.` + `application`, `application.on-demand-install-capable`, `application.watchapp`, `application.watchapp2`, `application.watchapp2-container`, `application.messages`, `app-extension`, `app-extension.messages`, `app-extension.messages-sticker-pack`, `app-extension.intents-service`, `extensionkit-extension`, `watchkit-extension`, `watchkit2-extension`, `tv-app-extension`, `xpc-service`, `system-extension`, `driver-extension`, plus any other type starting with `com.apple.product-type.application` or `com.apple.product-type.app-extension`; everything else is dropped.
 3. **A listed ID is kept only when valid:** 1–255 ASCII letters, digits, `.` and `-` (so `$(UNRESOLVED)` values are dropped); an empty result after filtering counts as "nothing usable" and falls back to the guess.
 4. **Line format:** guest → host `hangar-provisioning {"platform":…,"bundleIDs":[…]}` (`bundleIDs` absent for the fallback); host → guest `provisioning {JobProvisioning json}` or `provisioning-failed <reason>`. The host uses the job's own platform; the line's platform is only logged.
@@ -40,7 +40,7 @@
 2. **A reply with many profiles** (64 × ~16 KB, base64 in JSON, ~1.5 MB on one line) through the byte-at-a-time control reader → it must arrive whole and decode; Task 5 tests it through a pipe.
 3. **The host goes away or cancels while the guest waits** → the wait ends at once and the job ends cancelled, never hanging until the timeout; Task 5 tests cancel and EOF during the wait.
 4. **Nested apps** (`com.acme` and `com.acme.pro` both Hangar apps) → `com.acme`'s build is refused `com.acme.pro.widget`, `com.acme.pro`'s build gets it; Task 2 tests both directions.
-5. **Xcode output with the same target twice, unresolved `$(…)` IDs, or only frameworks** → deduplicated and sorted, invalid IDs dropped, and an empty result falls back to the guess instead of asking for nothing; Task 4 tests all three.
+5. **A NepTunes-shaped project:** embedded helper apps (one with a dashed bundle ID) reached only through target dependencies, an unrelated target in the same project, a cross-project dependency, a package product, plus duplicate or unresolved `$(…)` IDs → the helpers are listed and the unrelated target, packages and invalid IDs are not. A scheme with no file, or a project outside the checkout, falls back to the guess or is skipped. Task 4 tests all of these.
 
 ---
 
@@ -237,45 +237,65 @@ git commit -m "Let the provisioning route take the archive's bundle IDs"
 
 ### Task 4: The guest lists the bundle IDs an archive signs
 
+Xcode alone cannot do it: `-showBuildSettings … -scheme … archive` (and `-showBuildSettingsForIndex`) return only the scheme's direct targets, never their dependencies (checked on NepTunes with Xcode 27.2: no Dock, no Widget), and `-dry-run` exits 64. So the closure is computed from the scheme and the project files, and Xcode only resolves each target's settings.
+
 **Files:**
-- Create: `Sources/HangarWorker/Steps/ArchiveBundleIDs.swift`
-- Modify: `Sources/HangarWorker/Steps/ArchiveStep.swift` (make `container(_:repository:)` internal)
+- Create: `Sources/HangarWorker/Steps/ArchiveBundleIDs/XcodeScheme.swift` (finding and reading the `.xcscheme`)
+- Create: `Sources/HangarWorker/Steps/ArchiveBundleIDs/ProjectGraph.swift` (reading `project.pbxproj`, the dependency closure)
+- Create: `Sources/HangarWorker/Steps/ArchiveBundleIDs/ArchiveBundleIDs.swift` (settings from Xcode, the filter, the cap, the result)
+- Create: `Tests/HangarWorkerTests/Fixtures/ArchiveShape/Shape.xcodeproj/project.pbxproj`, `Tests/HangarWorkerTests/Fixtures/ArchiveShape/Shape.xcodeproj/xcshareddata/xcschemes/Shape.xcscheme`, `Tests/HangarWorkerTests/Fixtures/ArchiveShape/Shape.xcworkspace/contents.xcworkspacedata`, `Tests/HangarWorkerTests/Fixtures/ArchiveShape/Kit/Kit.xcodeproj/project.pbxproj`
 - Test: `Tests/HangarWorkerTests/ArchiveBundleIDsTests.swift`
+
+**The fixture** (copied into a temporary checkout by each test; it is already under the target's copied `Fixtures` resources) mirrors NepTunes. `Shape.xcodeproj` has the app `Shape` (application) depending on `Shape Dock` (application) and `Shape Widget` (application), both embedded; `Shape Widget` depends on the framework `ShapeKit` and on a Swift package product (`productRef`); `Shape` also depends, across projects, on `KitHelper` (xpc-service) in `Kit/Kit.xcodeproj`, referenced by a `PBXFileReference` in the `<group>` source tree; and `Unrelated` (application) is in the same project but in no dependency chain. The shared scheme `Shape` builds `Shape` for archiving with `ArchiveAction buildConfiguration = "Release"`. The workspace references both projects (`group:`).
 
 **Interfaces:**
 - Produces:
-  - `enum ArchiveBundleIDs` with `static let signedProductTypes: Set<String>` (call 2) and `static func isSigned(productType: String) -> Bool`.
-  - `static func command(workflow: Workflow, action: WorkflowAction, repository: String, layout: WorkspaceLayout, developerDir: String, environment: [String: String]) -> ProcessCommand` (call 1; `discardsStandardError: true`).
-  - `static func parse(_ json: Data) -> [String]?`: deduplicated, sorted, valid IDs of signed product types; nil when the JSON is unreadable or nothing usable remains.
-  - `struct TooManyBundleIDs: Error, CustomStringConvertible { var count: Int }`, description `"this archive signs \(count) bundle IDs; Hangar provides development profiles for at most 64"`.
-  - `static func list(runner: any ProcessRunner, command: ProcessCommand) async throws -> Result<[String], ListingFailure>` where `ListingFailure: Error, CustomStringConvertible` carries why (`"xcodebuild -showBuildSettings exited with status N"`, `"Xcode listed no signed bundle"`); throws only `TooManyBundleIDs` (more than `JobProvisioningRequest.maximumBundleIDs`).
+  - `struct XcodeScheme: Equatable { var archiveConfiguration: String; var targets: [TargetReference] }` with `struct TargetReference: Hashable { var project: String /* absolute .xcodeproj path */; var blueprintID: String; var name: String }`.
+  - `static func XcodeScheme.find(named: String, workflow: Workflow, repository: String) throws -> XcodeScheme?`: looks in the container's `xcshareddata/xcschemes`, then any `xcuserdata/*.xcuserdatad/xcschemes`; for a workspace, its own folders first, then those of each project its `contents.xcworkspacedata` lists. Only `BuildActionEntry` with `buildForArchiving = "YES"`; `ReferencedContainer = "container:…"` resolved against the folder holding the scheme's container. `archiveConfiguration` defaults to `Release`. Nil when no scheme file exists (Xcode's auto-created schemes have none).
+  - `struct ProjectGraph` with `static func load(_ projectPath: String) throws -> ProjectGraph` and `func dependencies(of blueprintID: String) -> [TargetReference]`: direct ones only, from `PBXNativeTarget.dependencies` → `PBXTargetDependency.target`, or `targetProxy` → `PBXContainerItemProxy` (`proxyType` 1) whose `containerPortal` is this project or a `PBXFileReference` to an `.xcodeproj` that resolves (through its `<group>` chain from the main group, or `SOURCE_ROOT`) to a path inside `repository`. `PBXTargetDependency` with `productRef` (a package product) is skipped; a reference outside the checkout or with another source tree is skipped and named in the reasons.
+  - `static func closure(of roots: [TargetReference], repository: String) throws -> [TargetReference]`: breadth-first over `ProjectGraph`s loaded once per project, each target visited once (cycles end).
+  - `enum ArchiveBundleIDs`: `static let signedProductTypes: Set<String>` (call 2); `static func isSigned(productType: String) -> Bool`; `static func settingsCommand(project: String, targets: [String], configuration: String, developerDir: String, environment: [String: String]) -> ProcessCommand` (call 1); `static func parseSettings(_ json: Data) -> [(target: String, productType: String, bundleID: String)]?`; `struct TooManyBundleIDs: Error, CustomStringConvertible { var count: Int }` with description `"this archive signs \(count) bundle IDs; Hangar provides development profiles for at most 64"`; `struct ListingFailure: Error, CustomStringConvertible { var reason: String }`.
+  - `static func list(workflow: Workflow, action: WorkflowAction, repository: String, developerDir: String, environment: [String: String], runner: any ProcessRunner) async throws -> Result<[String], ListingFailure>`: scheme → closure → one settings call per project → filter by product type, drop invalid IDs (`JobProvisioningRequest.isValidBundleID`), dedup, sort. `.failure` for: no scheme file (`"the scheme Demo has no scheme file"`), an unreadable project, a settings call that fails (`"xcodebuild -showBuildSettings exited with status N"`), or nothing usable (`"Xcode listed no signed bundle"`). Throws only `TooManyBundleIDs` (more than `JobProvisioningRequest.maximumBundleIDs`).
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 1: Write the fixture and the failing tests**
 
 ```swift
-@Test func theCommandAsksXcodeForTheArchivesSettings() {
-    // arguments start with ["-showBuildSettings", "-json", "archive"], contain "-scheme" "Demo",
-    // "-destination" <iOS generic>, "-derivedDataPath" layout.derivedData, "-disableAutomaticPackageResolution";
-    // no "-xcconfig"; environment["DEVELOPER_DIR"] == developerDir
+@Test func theSchemeNamesItsArchiveTargetsAndConfiguration() throws {
+    // find(named: "Shape", workflow: Workflow(project: "Shape.xcodeproj", …), repository: checkout)
+    // archiveConfiguration == "Release"; targets.map(\.name) == ["Shape"]; targets[0].project == checkout + "/Shape.xcodeproj"
+    // the same through Workflow(workspace: "Shape.xcworkspace", …); a scheme name with no file → nil
 }
 
-@Test func onlySignedBundlesCountDeduplicatedAndSorted() {
-    // JSON with targets: app (application, com.acme.demo), widget (app-extension, com.acme.demo.widget) listed twice,
-    // helper (application, com.acme.demo-Dock), xpc (xpc-service), framework, static library, bundle, macro (tool),
-    // a package target without PRODUCT_TYPE, and an extension with "$(UNSET).ext":
-    #expect(ArchiveBundleIDs.parse(json) == ["com.acme.demo", "com.acme.demo-Dock", "com.acme.demo.widget", "com.acme.demo.xpc"])
+@Test func theClosureFollowsDependenciesAcrossProjectsButNotPackagesOrUnrelatedTargets() throws {
+    // closure(of: scheme.targets).map(\.name).sorted()
+    //   == ["KitHelper", "Shape", "Shape Dock", "Shape Widget", "ShapeKit"]   // no "Unrelated", no package product
 }
 
-@Test func nothingUsableIsNil() {
-    // only a framework → nil; "not json" → nil
+@Test func aProjectReferenceOutsideTheCheckoutIsSkipped() throws {
+    // rewrite the Kit file reference's path to "../../Elsewhere/Kit.xcodeproj" → KitHelper absent, the rest as above
 }
 
-@Test func moreThanSixtyFourFailsTheListing() async {
-    // 65 distinct app-extension targets scripted on a RecordingProcessRunner → throws TooManyBundleIDs(count: 65)
+@Test func theSettingsCommandAsksForEveryTargetOfAProjectAtOnce() {
+    // arguments == ["-showBuildSettings", "-json", "-project", p, "-target", "Shape", "-target", "Shape Dock",
+    //   "-configuration", "Release", "-disableAutomaticPackageResolution"]; environment["DEVELOPER_DIR"] == developerDir
 }
 
-@Test func aFailedCommandIsAListingFailure() async throws {
-    // exit 65 → .failure whose description mentions "status 65"
+@Test func aNepTunesShapedArchiveListsItsEmbeddedHelpers() async throws {
+    // RecordingProcessRunner scripts the settings JSON per project call: Shape com.acme.shape, Shape Dock
+    // com.acme.shape-Dock, Shape Widget com.acme.shape.widget, ShapeKit (framework) com.acme.shapekit,
+    // KitHelper (xpc-service) com.acme.shape.kithelper, plus an Unrelated entry the runner would answer if asked.
+    // list(...) == .success(["com.acme.shape", "com.acme.shape-Dock", "com.acme.shape.kithelper", "com.acme.shape.widget"])
+    // no settings command names "-target Unrelated"; two settings commands (one per project)
+}
+
+@Test func onlySignedValidIDsCountDeduplicatedAndSorted() {
+    // parseSettings + filter: a target listed twice, "$(UNSET).ext", a static library, a bundle, a tool → dropped as described
+}
+
+@Test func failuresFallBackAndTooManyThrows() async throws {
+    // a settings call exiting 65 → .failure, reason mentions "status 65"
+    // no scheme file → .failure("the scheme Demo has no scheme file")
+    // 65 distinct app-extension targets in the closure (scripted settings) → throws TooManyBundleIDs(count: 65)
 }
 ```
 
@@ -284,9 +304,9 @@ git commit -m "Let the provisioning route take the archive's bundle IDs"
 Run: `swift test --scratch-path /Users/adam/Library/Developer/hangar/main/.build --filter ArchiveBundleIDsTests`
 Expected: FAIL to compile.
 
-- [ ] **Step 3: Implement** in `ArchiveBundleIDs.swift`
+- [ ] **Step 3: Implement** the three files
 
-Decode `[{target, buildSettings: {PRODUCT_TYPE, PRODUCT_BUNDLE_IDENTIFIER}}]` leniently (unknown keys ignored, entries without either setting skipped). Run the command with `onLine: { _ in }`, so the JSON does not flood the job log.
+Read schemes and workspace data with `XMLParser`. Read `project.pbxproj` with `PropertyListSerialization` (it reads the OpenStep text format, the same data `plutil -convert json` yields, without a process; call 1). Run settings commands with `onLine: { _ in }` so their JSON stays out of the job log. If a multi-target settings call fails, retry once per target before giving up (call 1).
 
 - [ ] **Step 4: Run to verify they pass**
 
@@ -295,8 +315,8 @@ Run: same command. Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Sources/HangarWorker/Steps/ArchiveBundleIDs.swift Sources/HangarWorker/Steps/ArchiveStep.swift Tests/HangarWorkerTests/ArchiveBundleIDsTests.swift
-git commit -m "List the bundle IDs an archive signs from Xcode's build settings"
+git add Sources/HangarWorker/Steps/ArchiveBundleIDs Tests/HangarWorkerTests/Fixtures/ArchiveShape Tests/HangarWorkerTests/ArchiveBundleIDsTests.swift
+git commit -m "List the bundle IDs an archive signs from its scheme's target closure"
 ```
 
 ---
@@ -384,19 +404,20 @@ Replace `Fixture.runGuest(_ signing:)` with `runGuest(_ answer: Result<JobProvis
 
 ```swift
 @Test func aGuestArchiveAsksForTheBundleIDsXcodeListsAfterResolvingPackages() async throws {
-    // script "-showBuildSettings" with the Task 4 JSON (app + widget + framework)
-    // requests == [GuestProvisioningRequest(platform: .iOS, bundleIDs: ["com.acme.demo", "com.acme.demo.widget"])]
+    // when the resolve command runs (fixture.runner.whenRunning), copy Fixtures/ArchiveShape into layout.repository and
+    // point the workflow at "Shape.xcodeproj", scheme "Shape"; script "-showBuildSettings" per project as in Task 4
+    // requests == [GuestProvisioningRequest(platform: .iOS, bundleIDs: ["com.acme.shape", "com.acme.shape-Dock", "com.acme.shape.kithelper", "com.acme.shape.widget"])]
     // command order: -resolvePackageDependencies, then -showBuildSettings, then archive
-    // log contains "asking for development profiles for the 2 bundle IDs this archive signs: com.acme.demo, com.acme.demo.widget"
+    // log contains "asking for development profiles for the 4 bundle IDs this archive signs: com.acme.shape, com.acme.shape-Dock, com.acme.shape.kithelper, com.acme.shape.widget"
 }
 
 @Test func whenXcodeCannotListThemTheGuestAsksByName() async throws {
-    // "-showBuildSettings" exits 65 → requests == [GuestProvisioningRequest(platform: .iOS, bundleIDs: nil)]
+    // with the fixture in place, "-showBuildSettings" exits 65 (also on the per-target retry) → requests == [GuestProvisioningRequest(platform: .iOS, bundleIDs: nil)]
     // log contains "could not list the bundle IDs this archive signs (xcodebuild -showBuildSettings exited with status 65); asking for the app's bundle IDs by name instead"
 }
 
 @Test func tooManyBundleIDsFailsTheArchiveStep() async throws {
-    // 65 extension targets → .finished, failed; failureReason contains "at most 64"; no request; no archive command
+    // a closure with 65 extension targets (scripted settings) → .finished, failed; failureReason contains "at most 64"; no request; no archive command
 }
 
 @Test func aMissingIOSProfileWithoutTheKeyFailsTheArchiveStepBeforeXcode() async throws {
@@ -582,4 +603,4 @@ git commit -m "Document mid-job provisioning for the bundle IDs an archive signs
 ### Task 10: Check on a VM Mac (owner-run, after release)
 
 - [ ] **Step 1:** With a server and worker built from this branch deployed through the usual release, deploy NepTunes `Internal` to rurzobuk-max (VM).
-  Expected: the archive log has `asking for development profiles for the N bundle IDs this archive signs: …` (not the fallback line) naming `pl.micropixels.NepTunes-Dock` and `pl.micropixels.NepTunes-Widget`, a profile line for each, and the archive succeeds as on the mini. If the fallback line shows instead, `-showBuildSettings archive` did not list the embedded targets: report it before going further.
+  Expected: the archive log has `asking for development profiles for the N bundle IDs this archive signs: …` (not the fallback line) naming `pl.micropixels.NepTunes-Dock` and `pl.micropixels.NepTunes-Widget`, a profile line for each, and the archive succeeds as on the mini. If the fallback line shows instead, the log says why (scheme file, project reference or settings call): report it before going further.
