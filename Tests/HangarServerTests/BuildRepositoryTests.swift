@@ -58,6 +58,19 @@ import Testing
         #expect(try builds.job(id: job)?.machineID == nil)
     }
 
+    @Test func unassignKeepsAPinnedJobOnItsMac() throws {
+        let mini = UUID()
+        var build = makeBuild()
+        build.pinnedMachineID = mini
+        build.jobs[0].machineID = mini
+        try builds.insert(build, workflow: workflow)
+        let job = build.jobs[0].id
+        #expect(try builds.assign(jobID: job, to: mini, at: Date()))
+        #expect(try builds.unassign(jobID: job))
+        let requeued = try #require(try builds.job(id: job))
+        #expect(requeued.status == .queued && requeued.machineID == mini)
+    }
+
     @Test func refreshBuildStatusDerives() throws {
         let build = makeBuild()
         try builds.insert(build, workflow: workflow)

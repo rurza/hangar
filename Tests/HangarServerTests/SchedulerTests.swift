@@ -310,13 +310,17 @@ import Testing
         let queued = job(pinned: pinnedMachine.id)
         let plan = Scheduler.plan(jobs: [queued], machines: [other, pinnedMachine], minFreeDiskGB: 20)
         #expect(plan.assignments.isEmpty)
-        // Only its own Mac is named: the other one is not what it waits for.
+        // Only its own Mac is weighed, and busy is no note: the job is simply next on it.
         #expect(plan.waiting[queued.id] == ["Mac mini": [.busy]])
-        #expect(Scheduler.queueNote(plan.waiting[queued.id]!) == "Mac mini: busy")
-        // Its Mac removed: every other Mac says why it can't take the job, rather than "no machines registered".
+        #expect(Scheduler.queueNote(pinned: true, plan.waiting[queued.id]!) == nil)
+        #expect(Scheduler.queueNote(pinned: true, ["Mac mini": [.paused, .busy]]) == nil)
+        // What only its owner can fix is said.
+        #expect(Scheduler.queueNote(pinned: true, ["Mac mini": [.offline]]) == "Mac mini: offline")
+        // Its Mac removed: no other Mac is weighed, and the note says why nothing takes it.
         let orphan = job(pinned: UUID())
-        #expect(Scheduler.plan(jobs: [orphan], machines: [other], minFreeDiskGB: 20).waiting[orphan.id]
-            == ["MacBook Pro": [.notPinned]])
+        let orphaned = Scheduler.plan(jobs: [orphan], machines: [other], minFreeDiskGB: 20)
+        #expect(orphaned.assignments.isEmpty && orphaned.waiting[orphan.id] == [:])
+        #expect(Scheduler.queueNote(pinned: true, [:]) == "the Mac this build was deployed to was removed")
 
         let free = machine("Mac mini")
         let pinnedToFree = job(pinned: free.id)

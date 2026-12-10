@@ -157,7 +157,7 @@ public actor SchedulerLoop {
                     try builds.workflow(buildID: job.buildID), build?.pinnedMachineID, build.map { teamKey($0.appID) } ?? true
                 )
             }
-            guard let (workflow, pinned, teamKey) = requirements[job.buildID], let workflow else {
+            guard let (workflow, buildPin, teamKey) = requirements[job.buildID], let workflow else {
                 // Only builds inserted before workflows were stored lack one; they can never be matched.
                 if try builds.transitionJob(
                     id: job.id, from: [.queued], to: .failed, at: now, failureReason: "build has no stored workflow")
@@ -169,7 +169,8 @@ public actor SchedulerLoop {
             candidates.append(
                 Self.queuedJob(
                     id: job.id, buildID: job.buildID, createdAt: job.createdAt, action: job.action, workflow: workflow,
-                    pinned: pinned, teamKey: teamKey, signingProblem: signingProblem))
+                    // A pinned build's queued jobs carry their Mac (builds from before that only the build does).
+                    pinned: job.machineID ?? buildPin, teamKey: teamKey, signingProblem: signingProblem))
         }
 
         let plan = Scheduler.plan(jobs: candidates, machines: snapshots, minFreeDiskGB: config.minFreeDiskGB)
@@ -181,8 +182,9 @@ public actor SchedulerLoop {
             if job.queueNote != nil { try builds.setQueueNote(jobID: job.id, note: nil) }
             try publishChange(jobID: job.id, buildID: job.buildID)
         }
+        let pinned = Set(candidates.filter { $0.pinnedMachineID != nil }.map(\.id))
         for (jobID, reasons) in plan.waiting {
-            let note = Scheduler.queueNote(reasons)
+            let note = Scheduler.queueNote(pinned: pinned.contains(jobID), reasons)
             guard let job = byID[jobID], job.queueNote != note else { continue }
             try builds.setQueueNote(jobID: jobID, note: note)
             if let updated = try builds.job(id: jobID) { events.publish(.server(.job(updated))) }

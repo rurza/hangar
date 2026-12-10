@@ -93,7 +93,10 @@ public struct BuildService: Sendable {
         let build = Build(
             id: buildID, appID: app.id, workflow: request.workflow, ref: request.ref, commit: commit,
             buildNumber: number, status: .queued, pinnedMachineID: pinned?.id, createdAt: now,
-            jobs: workflow.actions.map { Job(id: UUID(), buildID: buildID, action: $0, status: .queued, createdAt: now) })
+            // A picked Mac is every job's from the start: the scheduler only hands them to it in turn.
+            jobs: workflow.actions.map {
+                Job(id: UUID(), buildID: buildID, action: $0, status: .queued, machineID: pinned?.id, createdAt: now)
+            })
         try builds.insert(build, workflow: workflow)
         events.publish(.server(.build(build)))
         scheduler.poke()

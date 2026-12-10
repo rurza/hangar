@@ -177,15 +177,14 @@ public enum Scheduler {
         for job in ordered {
             var reasons: [String: [Ineligibility]] = [:]
             var eligible: [Int] = []
-            for (index, machine) in machines.enumerated() {
+            // A pinned job belongs to its Mac: no other one is weighed, or named in why it waits.
+            for (index, machine) in machines.enumerated()
+            where job.pinnedMachineID == nil || job.pinnedMachineID == machine.id {
                 let blockers = ineligibility(of: job, on: machine, minFreeDiskGB: minFreeDiskGB)
                 if blockers.isEmpty { eligible.append(index) } else { reasons[machine.name] = blockers }
             }
             guard let best = eligible.min(by: { rank(machines[$0]) < rank(machines[$1]) }) else {
-                // A pinned job waits for its Mac only: the others' "pinned to another machine" reads as if they were
-                // the ones it waits for. Kept when its Mac is gone, so the note still says why nothing takes it.
-                let pinnedMachine = reasons.filter { $0.value != [.notPinned] }
-                plan.waiting[job.id] = pinnedMachine.isEmpty ? reasons : pinnedMachine
+                plan.waiting[job.id] = reasons
                 continue
             }
             plan.assignments.append(Assignment(jobID: job.id, machineID: machines[best].id))
@@ -193,6 +192,16 @@ public enum Scheduler {
             machines[best].runningJobs += 1
         }
         return plan
+    }
+
+    /// What a waiting job's queue note says, or nil when there is nothing to say: a pinned job whose Mac is only busy
+    /// or paused is simply next on it (the build page shows that from the job's machine). A pinned job with no
+    /// reasons lost its Mac.
+    public static func queueNote(pinned: Bool, _ reasons: [String: [Ineligibility]]) -> String? {
+        guard pinned else { return queueNote(reasons) }
+        if reasons.isEmpty { return "the Mac this build was deployed to was removed" }
+        if reasons.values.joined().allSatisfy({ $0 == .busy || $0 == .paused }) { return nil }
+        return queueNote(reasons)
     }
 
     /// `"<machine>: <reason>, <reason>; <machine>: <reason>"`, machines sorted by name.

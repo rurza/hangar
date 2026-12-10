@@ -191,6 +191,19 @@ private struct DescriptionASC: AppStoreConnectClient {
         }
     }
 
+    @Test func aPinnedBuildRunsItsJobsInTurnOnItsMacWithoutANote() async throws {
+        let fixture = try fixture()
+        let mini = try addMachine(fixture, "mini", report: report())
+        _ = try addMachine(fixture, "max", report: report())
+        let build = try await fixture.server.buildService.deploy(
+            DeployRequest(app: "legilo", workflow: "testflight", ref: "main", machine: "mini"))
+        try await fixture.server.scheduler.tick()
+        let jobs = try build.jobs.map { try #require(try fixture.server.builds.job(id: $0.id)) }
+        // One slot: the first job is handed to the mini, the second is next there. The idle max never gets one.
+        #expect(jobs.map(\.status) == [.assigned, .queued])
+        #expect(jobs.allSatisfy { $0.machineID == mini.id && $0.queueNote == nil })
+    }
+
     @Test func aPinnedMachineIsJudgedAlone() async throws {
         let fixture = try fixture()
         _ = try addMachine(fixture, "good", report: report())

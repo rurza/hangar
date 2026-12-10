@@ -58,13 +58,16 @@ import Testing
             """#
         let output = try Self.run(job, """
             [jobRunLine(input, { name: 'rurzomac-mini' }), jobRunLine(input, null), jobRunLine({ machineID: 'M1' }, null),
-             jobRunLine({}, null)].join('\\n')
+             jobRunLine({}, null), jobRunLine({ status: 'queued', machineID: 'M1' }, { name: 'rurzomac' }),
+             jobRunLine({ status: 'queued', machineID: 'M1' }, { name: 'rurzomac', paused: true })].join('\\n')
             """)
         #expect(output == """
             rurzomac-mini · Worker 0.5.0 (a1c9b45d) · Xcode 27.2 (27B48)
             old-name · Worker 0.5.0 (a1c9b45d) · Xcode 27.2 (27B48)
             Unknown machine
             No machine yet
+            rurzomac · Up next
+            rurzomac · Builds paused
             """)
     }
 }

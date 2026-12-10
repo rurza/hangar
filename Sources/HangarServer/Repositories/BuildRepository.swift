@@ -165,13 +165,15 @@ public struct BuildRepository: Sendable {
         }
     }
 
-    /// Puts an assigned job back in the queue; false when it is no longer assigned (e.g. it started meanwhile).
+    /// Puts an assigned job back in the queue, on its build's pinned Mac if it has one; false when it is no longer
+    /// assigned (e.g. it started meanwhile).
     @discardableResult
     public func unassign(jobID: UUID) throws -> Bool {
         try database.write { db in
             try db.execute(
                 sql: """
-                    UPDATE jobs SET status = 'queued', machine_id = NULL, assigned_at = NULL, dispatched_at = NULL
+                    UPDATE jobs SET status = 'queued', assigned_at = NULL, dispatched_at = NULL,
+                        machine_id = (SELECT pinned_machine_id FROM builds WHERE builds.id = jobs.build_id)
                     WHERE id = ? AND status = 'assigned'
                     """,
                 arguments: [jobID.uuidString])

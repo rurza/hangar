@@ -195,6 +195,8 @@ final class FakeSourceHost: SourceHost {
         let (machine, _) = try machines.create(name: "studio")
         let build = try await service.deploy(request(machine: "studio"))
         #expect(build.pinnedMachineID == machine.id)
+        // Every job is the picked Mac's from the start.
+        #expect(!build.jobs.isEmpty && build.jobs.allSatisfy { $0.machineID == machine.id && $0.status == .queued })
     }
 
     @Test func unknownMachineReservesNothing() async throws {
