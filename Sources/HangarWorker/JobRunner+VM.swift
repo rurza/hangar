@@ -21,9 +21,9 @@ extension JobRunner {
     public enum Mode: Sendable {
         /// All of it, on this Mac.
         case standard
-        /// A VM guest: an archive stops after `post-xcodebuild` and hands off to the host; `GuestSigning` says how it
-        /// signs. Test jobs run whole.
-        case guest(GuestSigning)
+        /// A VM guest: an archive stops after `post-xcodebuild` and hands off to the host; its archive step asks the
+        /// `GuestProvisioner` for what it signs with once packages are resolved. Test jobs run whole.
+        case guest(GuestProvisioner)
     }
 
     /// What a guest's archive signs with: the server's development profiles (installed by `GuestJobRunner`), or the
@@ -46,6 +46,21 @@ extension JobRunner {
             self.missing = missing
             self.notes = notes
             self.teamID = teamID
+        }
+
+        /// What the server answered a guest's request with.
+        public init(_ provisioning: JobProvisioning) {
+            self.init(
+                profiles: provisioning.profiles, developmentKey: provisioning.developmentKey,
+                missing: provisioning.missing, notes: provisioning.notes, teamID: provisioning.teamID)
+        }
+
+        /// Why an archive cannot sign with `provisioning`, or nil when it can: an iOS-family archive with a profile
+        /// missing and no development key would only fail in Xcode. A Mac app may sign without a profile.
+        public static func problem(_ provisioning: JobProvisioning, platform: Platform) -> String? {
+            guard !provisioning.missing.isEmpty, provisioning.developmentKey == nil, platform != .macOS else { return nil }
+            let reasons = provisioning.missing.map { "\($0.bundleID): \($0.reason)" }.joined(separator: "; ")
+            return "Hangar has no development profile for this archive (\(reasons)), and no development key came with it: fix that, or add a development key in Settings › App Store Connect (it never comes for another app's bundle ID or one outside this app's)"
         }
 
         /// Manual development signing for every target whose bundle ID has a profile, chosen per target by bundle
@@ -81,15 +96,46 @@ extension JobRunner {
         }
     }
 
-    /// The archive step's signing, logged: automatic on a host Mac or with the development key, the server's profiles
-    /// otherwise. Writes the `-xcconfig` for the latter.
-    func guestArchiveSigning(layout: WorkspaceLayout, log: @escaping @Sendable (String) -> Void) throws -> ArchiveSigning {
-        guard case .guest(let signing) = mode else { return .automatic }
+    /// The archive step's signing, logged, after packages are resolved: automatic on a host Mac; in a VM guest, asks
+    /// the provisioner for the bundle IDs Xcode lists (or by the app's name when it cannot list them) and signs with
+    /// the development key when one came, the server's profiles otherwise (writing their `-xcconfig`). Fails when an
+    /// iOS-family archive could not sign; a cancelled wait ends the step cancelled.
+    func guestArchiveSigning(
+        workflow: Workflow, action: WorkflowAction, layout: WorkspaceLayout, developerDir: String,
+        environment: [String: String], log: @escaping @Sendable (String) -> Void
+    ) async throws -> (signing: ArchiveSigning, developmentKey: AppStoreConnectKey?) {
+        guard case .guest(let provisioner) = mode else { return (.automatic, nil) }
+        var skipped: [String] = []
+        let request: GuestProvisioningRequest
+        switch try await ArchiveBundleIDs.list(
+            workflow: workflow, action: action, repository: layout.repository, developerDir: developerDir,
+            environment: environment, runner: runner, skipped: &skipped)
+        {
+        case .success(let bundleIDs):
+            for reason in skipped { log("left a dependency out of the bundle ID list: \(reason)") }
+            log(bundleIDs.count == 1
+                ? "asking for a development profile for the bundle ID this archive signs: \(bundleIDs[0])"
+                : "asking for development profiles for the \(bundleIDs.count) bundle IDs this archive signs: \(bundleIDs.joined(separator: ", "))")
+            request = GuestProvisioningRequest(platform: action.platform, bundleIDs: bundleIDs)
+        case .failure(let failure):
+            log("could not list the bundle IDs this archive signs (\(failure.reason)); asking for the app's bundle IDs by name instead")
+            request = GuestProvisioningRequest(platform: action.platform, bundleIDs: nil)
+        }
+        let provisioning: JobProvisioning
+        do {
+            provisioning = try await provisioner.request(request)
+        } catch GuestProvisioningError.cancelled {
+            throw JobCancelled()
+        }
+        let signing = GuestSigning(provisioning)
         signing.notes.forEach(log)
         for missing in signing.missing { log("no development profile for \(missing.bundleID): \(missing.reason)") }
+        if let problem = GuestSigning.problem(provisioning, platform: action.platform) {
+            throw GuestSigningProblem(description: problem)
+        }
         if let key = signing.developmentKey {
             log("signing for development with Hangar's development key \(key.keyID), since a profile is missing; Hangar's own App Store Connect key is not in this VM")
-            return .automatic
+            return (.automatic, key)
         }
         let names = signing.profiles.map(\.bundleID).sorted()
         log(names.isEmpty
@@ -98,7 +144,7 @@ extension JobRunner {
         let path = layout.jobDirectory + "/hangar-signing.xcconfig"
         try FileManager.default.createDirectory(atPath: layout.jobDirectory, withIntermediateDirectories: true)
         try Data(signing.xcconfig.utf8).write(to: URL(fileURLWithPath: path))
-        return .profiles(xcconfig: path)
+        return (.profiles(xcconfig: path), nil)
     }
 
     /// A guest archive's `post-xcodebuild`, which runs before the host's export: without the exported product's path.
@@ -228,6 +274,36 @@ extension JobRunner {
             teamKey: key.isTeamKey ? key : nil, keyFile: AppStoreConnectKeyFile(directory: layout.keyDirectory),
             testDestination: nil)
     }
+}
+
+/// How a VM guest's archive step gets what it signs with: it sends the request to its host, which relays it to the
+/// server, and waits for the answer (`GuestJobRunner`).
+public struct GuestProvisioner: Sendable {
+    public var request: @Sendable (GuestProvisioningRequest) async throws -> JobProvisioning
+
+    public init(request: @escaping @Sendable (GuestProvisioningRequest) async throws -> JobProvisioning) {
+        self.request = request
+    }
+}
+
+/// Why a guest got no answer to its provisioning request.
+public enum GuestProvisioningError: Error, CustomStringConvertible {
+    /// The host or the server could not answer; the reason is the archive step's.
+    case failed(String)
+    /// The job was cancelled, or the host went away, while the guest waited.
+    case cancelled
+
+    public var description: String {
+        switch self {
+        case .failed(let reason): reason
+        case .cancelled: "cancelled while waiting for this archive's development profiles"
+        }
+    }
+}
+
+/// An archive that cannot sign with what the server provided (`JobRunner.GuestSigning.problem`).
+struct GuestSigningProblem: Error, CustomStringConvertible {
+    var description: String
 }
 
 /// What a guest's archive leaves for its host, as paths in the guest. It travels as the last line of the guest's

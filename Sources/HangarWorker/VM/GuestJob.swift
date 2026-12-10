@@ -160,7 +160,14 @@ public struct GuestJobRunner: Sendable {
         let jobRunner = JobRunner(
             connection: connection, runner: runner, locator: XcodeLocator(runner: runner), dataDirectory: dataDirectory,
             machineName: bundle.machineName, keychain: keychain, preparationNote: bundle.vmNote,
-            mode: bundle.handsOffArchive ? .guest(signing) : .standard)
+            // Until the guest asks its host mid-job, the answer is what the host sent before boot.
+            mode: bundle.handsOffArchive
+                ? .guest(GuestProvisioner { _ in
+                    JobProvisioning(
+                        profiles: signing.profiles, missing: signing.missing, developmentKey: signing.developmentKey,
+                        notes: signing.notes, teamID: signing.teamID)
+                })
+                : .standard)
         return await jobRunner.execute(assignment, cancelled: cancelled, stopReason: stopReason)
     }
 

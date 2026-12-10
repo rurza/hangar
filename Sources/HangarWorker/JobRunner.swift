@@ -381,11 +381,12 @@ public struct JobRunner: Sendable {
         // Tests sign with the key when there is one, but do not need it. A VM guest never has the server's key: its
         // archive signs with the profiles Hangar provides, or the development key (`JobRunner+VM`).
         let key = assignment.appStoreConnectKey.flatMap { Self.nonEmpty($0.keyID) != nil && Self.nonEmpty($0.privateKey) != nil ? $0 : nil }
-        if case .guest(let signing) = mode {
+        if case .guest = mode {
             let secretNames = Set(assignment.environment.filter(\.isSecret).map(\.name))
+            // The development key, when one comes, comes mid-job with the profiles (`guestArchiveSigning`).
             return Prepared(
                 environment: merged.env, xcodebuildEnvironment: merged.env.filter { !secretNames.contains($0.key) },
-                developerDir: developerDir, teamKey: signing.developmentKey,
+                developerDir: developerDir, teamKey: nil,
                 keyFile: AppStoreConnectKeyFile(directory: layout.keyDirectory), testDestination: testDestination)
         }
         if action.kind == .archive, key == nil { throw PreparationError.appStoreConnectKeyMissing }
@@ -462,8 +463,10 @@ public struct JobRunner: Sendable {
                     workflow: workflow, action: action, repository: layout.repository, layout: layout,
                     developerDir: prepared.developerDir, environment: prepared.xcodebuildEnvironment,
                     gitHubToken: environment["HANGAR_GITHUB_TOKEN"], log: log.lines(StepName.archive))
-                let signing = try guestArchiveSigning(layout: layout, log: log.lines(StepName.archive))
-                try await prepared.keyFile.with(prepared.teamKey) { key in
+                let (signing, developmentKey) = try await guestArchiveSigning(
+                    workflow: workflow, action: action, layout: layout, developerDir: prepared.developerDir,
+                    environment: prepared.xcodebuildEnvironment, log: log.lines(StepName.archive))
+                try await prepared.keyFile.with(developmentKey ?? prepared.teamKey) { key in
                     try await step.archive(
                         workflow: workflow, action: action, repository: layout.repository, layout: layout,
                         developerDir: prepared.developerDir, key: key, environment: prepared.xcodebuildEnvironment,

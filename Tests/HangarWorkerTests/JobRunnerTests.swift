@@ -188,11 +188,42 @@ private final class Shared<Value: Sendable>: Sendable {
             await jobRunner().run(assignment, cancelled: cancelled, stopReason: stopReason)
         }
 
-        /// As a VM guest runs it: the guest's copy of the assignment, which has no App Store Connect key.
-        func runGuest(_ signing: JobRunner.GuestSigning) async -> GuestRunOutcome {
+        /// As a VM guest runs it: the guest's copy of the assignment, which has no App Store Connect key. The archive
+        /// step's request for development profiles gets `answer`; the requests it made come back with the outcome.
+        func runGuest(
+            _ answer: Result<JobProvisioning, GuestProvisioningError>
+        ) async -> (outcome: GuestRunOutcome, requests: [GuestProvisioningRequest]) {
             var guestCopy = assignment
             guestCopy.appStoreConnectKey = nil
-            return await jobRunner(mode: .guest(signing)).execute(guestCopy, cancelled: { false }, stopReason: { nil })
+            let requests = Shared<[GuestProvisioningRequest]>([])
+            let provisioner = GuestProvisioner { request in
+                requests.update { $0.append(request) }
+                return try answer.get()
+            }
+            let outcome = await jobRunner(mode: .guest(provisioner))
+                .execute(guestCopy, cancelled: { false }, stopReason: { nil })
+            return (outcome, requests.get())
+        }
+
+        /// Makes the job archive the scheme `Shape` of `Shape.xcodeproj`, whose files `write` puts into the clone
+        /// when packages are resolved (as a clone's are by then).
+        mutating func archiveShape(write: @escaping @Sendable (String) throws -> Void = Fixture.copyArchiveShape) {
+            let action = WorkflowAction(scheme: "Shape", platform: .iOS, export: .appStoreConnect)
+            assignment.job.action = action
+            assignment.workflow.project = "Shape.xcodeproj"
+            assignment.workflow.actions = [action]
+            runner.whenRunning { [repository = layout.repository] command in
+                if command.arguments.first == "-resolvePackageDependencies" { try? write(repository) }
+            }
+        }
+
+        static func copyArchiveShape(into repository: String) throws {
+            let source = try #require(
+                Bundle.module.url(forResource: "ArchiveShape", withExtension: nil, subdirectory: "Fixtures"))
+            for item in try FileManager.default.contentsOfDirectory(atPath: source.path) {
+                try FileManager.default.copyItem(
+                    atPath: source.path + "/" + item, toPath: repository + "/" + item)
+            }
         }
 
         /// Runs while a ticker moves the test clock forward, for steps that wait on it.
@@ -1002,7 +1033,7 @@ extension JobRunnerTests {
     @Test func aGuestArchiveSignsWithTheServersProfilesAndHandsOffWithoutAnyKey() async throws {
         let fixture = try Fixture()
         defer { fixture.removeAll() }
-        let outcome = await fixture.runGuest(JobRunner.GuestSigning(profiles: [Self.profile], notes: ["created development profile x"]))
+        let (outcome, _) = await fixture.runGuest(.success(JobProvisioning(profiles: [Self.profile], notes: ["created development profile x"])))
 
         let layout = fixture.layout
         guard case .handOff(let handOff) = outcome else {
@@ -1046,8 +1077,8 @@ extension JobRunnerTests {
                 keyFileSeen.update { $0 = FileManager.default.fileExists(atPath: layout.keyDirectory + "/AuthKey_DEV1.p8") }
             }
         }
-        let outcome = await fixture.runGuest(JobRunner.GuestSigning(
-            developmentKey: Self.developmentKey, missing: [MissingProfile(bundleID: "com.acme.demo.widget", reason: "not registered")]))
+        let (outcome, _) = await fixture.runGuest(.success(JobProvisioning(
+            missing: [MissingProfile(bundleID: "com.acme.demo.widget", reason: "not registered")], developmentKey: Self.developmentKey)))
 
         guard case .handOff = outcome else { Issue.record("expected a hand-off, got \(outcome)"); return }
         let archive = try #require(fixture.command(Self.isArchive))
@@ -1063,7 +1094,7 @@ extension JobRunnerTests {
         let fixture = try Fixture()
         defer { fixture.removeAll() }
         fixture.runner.recording.script(Self.isArchive, lines: ["error: nope"], exitCode: 65)
-        let outcome = await fixture.runGuest(JobRunner.GuestSigning(profiles: [Self.profile]))
+        let (outcome, _) = await fixture.runGuest(.success(JobProvisioning(profiles: [Self.profile])))
         guard case .finished(let result) = outcome else { Issue.record("expected the guest to finish, got \(outcome)"); return }
         #expect(result.status == .failed)
         #expect(fixture.connection.result == result)
@@ -1072,6 +1103,128 @@ extension JobRunnerTests {
         #expect(fixture.connection.status(of: "post-xcodebuild") == .succeeded)
         #expect(fixture.connection.status(of: "upload-artifacts") != nil)
         #expect(fixture.connection.status(of: "cleanup") == .succeeded)
+    }
+
+    private static func isSettings(_ command: ProcessCommand) -> Bool { command.arguments.first == "-showBuildSettings" }
+
+    @Test func aGuestArchiveAsksForTheBundleIDsXcodeListsAfterResolvingPackages() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        fixture.archiveShape()
+        ArchiveBundleIDsTests.scriptShapeSettings(fixture.runner.recording)
+        let (outcome, requests) = await fixture.runGuest(.success(JobProvisioning(profiles: [Self.profile])))
+
+        guard case .handOff = outcome else { Issue.record("expected a hand-off, got \(outcome)"); return }
+        let bundleIDs = ["com.acme.shape", "com.acme.shape-Dock", "com.acme.shape.kithelper", "com.acme.shape.widget"]
+        #expect(requests == [GuestProvisioningRequest(platform: .iOS, bundleIDs: bundleIDs)])
+        let commands = fixture.runner.commands
+        let resolve = try #require(commands.firstIndex { $0.arguments.first == "-resolvePackageDependencies" })
+        let settings = try #require(commands.firstIndex(where: Self.isSettings))
+        let archive = try #require(commands.firstIndex(where: Self.isArchive))
+        #expect(resolve < settings && settings < archive)
+        #expect(fixture.connection.logLines.contains(
+            "asking for development profiles for the 4 bundle IDs this archive signs: " + bundleIDs.joined(separator: ", ")))
+    }
+
+    @Test func aDependencyLeftOutOfTheListIsNamedInTheLog() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        fixture.archiveShape { repository in
+            try Fixture.copyArchiveShape(into: repository)
+            let pbxproj = repository + "/Shape.xcodeproj/project.pbxproj"
+            try String(contentsOfFile: pbxproj, encoding: .utf8)
+                .replacingOccurrences(of: "path = Kit.xcodeproj;", with: "path = ../../Elsewhere/Kit.xcodeproj;")
+                .write(toFile: pbxproj, atomically: true, encoding: .utf8)
+        }
+        ArchiveBundleIDsTests.scriptShapeSettings(fixture.runner.recording)
+        let (_, requests) = await fixture.runGuest(.success(JobProvisioning(profiles: [Self.profile])))
+
+        #expect(requests.first?.bundleIDs == ["com.acme.shape", "com.acme.shape-Dock", "com.acme.shape.widget"])
+        #expect(fixture.connection.logLines.contains {
+            $0.hasPrefix("left a dependency out of the bundle ID list: KitHelper: ") && $0.hasSuffix("is outside the checkout")
+        })
+    }
+
+    @Test func whenXcodeCannotListThemTheGuestAsksByName() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        fixture.archiveShape()
+        fixture.runner.recording.script(Self.isSettings, lines: ["error: nope"], exitCode: 65)
+        let (outcome, requests) = await fixture.runGuest(.success(JobProvisioning(profiles: [Self.profile])))
+
+        guard case .handOff = outcome else { Issue.record("expected a hand-off, got \(outcome)"); return }
+        #expect(requests == [GuestProvisioningRequest(platform: .iOS, bundleIDs: nil)])
+        // The multi-target call, then one per target of the first project.
+        #expect(fixture.runner.commands.filter(Self.isSettings).count > 1)
+        #expect(fixture.connection.logLines.contains(
+            "could not list the bundle IDs this archive signs (xcodebuild -showBuildSettings exited with status 65); asking for the app's bundle IDs by name instead"))
+    }
+
+    @Test func tooManyBundleIDsFailsTheArchiveStep() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        // 65 signed bundle IDs: the app and 64 extensions it depends on, with settings to match.
+        fixture.archiveShape { [recording = fixture.runner.recording] repository in
+            _ = try ArchiveBundleIDsTests.extensionsProject(count: 64, in: repository, runner: recording)
+        }
+        let (outcome, requests) = await fixture.runGuest(.success(JobProvisioning(profiles: [Self.profile])))
+
+        guard case .finished(let result) = outcome else { Issue.record("expected the guest to finish, got \(outcome)"); return }
+        #expect(result.status == .failed)
+        #expect(result.failureReason?.contains("at most 64") == true)
+        #expect(requests.isEmpty)
+        #expect(!fixture.runner.commands.contains(where: Self.isArchive))
+        #expect(fixture.connection.status(of: "archive") == .failed)
+    }
+
+    @Test func aMissingIOSProfileWithoutTheKeyFailsTheArchiveStepBeforeXcode() async throws {
+        let fixture = try Fixture()
+        defer { fixture.removeAll() }
+        let (outcome, _) = await fixture.runGuest(.success(JobProvisioning(
+            missing: [MissingProfile(bundleID: "com.acme.demo.widget", reason: "belongs to BatFi")])))
+
+        guard case .finished(let result) = outcome else { Issue.record("expected the guest to finish, got \(outcome)"); return }
+        #expect(result.status == .failed)
+        #expect(result.failureReason?.contains("com.acme.demo.widget: belongs to BatFi") == true)
+        #expect(!fixture.runner.commands.contains(where: Self.isArchive))
+        #expect(fixture.connection.status(of: "archive") == .failed)
+    }
+
+    @Test func aMacArchiveWithAMissingProfileStillArchives() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        let action = WorkflowAction(scheme: "Demo", platform: .macOS, export: .developerID, notarize: false)
+        fixture.assignment.job.action = action
+        fixture.assignment.workflow.actions = [action]
+        let (outcome, requests) = await fixture.runGuest(.success(JobProvisioning(
+            missing: [MissingProfile(bundleID: "com.acme.demo.widget", reason: "belongs to BatFi")])))
+
+        guard case .handOff = outcome else { Issue.record("expected a hand-off, got \(outcome)"); return }
+        #expect(requests == [GuestProvisioningRequest(platform: .macOS, bundleIDs: nil)])
+        let archive = try #require(fixture.command(Self.isArchive))
+        #expect(archive.arguments.contains("-xcconfig"))
+    }
+
+    @Test func aFailedOrCancelledRequestFailsTheArchiveStep() async throws {
+        let failing = try Fixture()
+        defer { failing.removeAll() }
+        let reason = "could not ask Hangar for this archive's development profiles: HTTP 500"
+        let (failed, _) = await failing.runGuest(.failure(.failed(reason)))
+        guard case .finished(let result) = failed else { Issue.record("expected the guest to finish, got \(failed)"); return }
+        #expect(result.status == .failed)
+        #expect(result.failureReason?.contains(reason) == true)
+        #expect(failing.connection.status(of: "archive") == .failed)
+        #expect(!failing.runner.commands.contains(where: Self.isArchive))
+
+        let cancelling = try Fixture()
+        defer { cancelling.removeAll() }
+        let (cancelled, _) = await cancelling.runGuest(.failure(.cancelled))
+        guard case .finished(let stopped) = cancelled else { Issue.record("expected the guest to finish, got \(cancelled)"); return }
+        #expect(stopped.status == .cancelled)
+        #expect(cancelling.connection.status(of: "archive") == .cancelled)
+        #expect(!cancelling.runner.commands.contains(where: Self.isArchive))
+        #expect(GuestProvisioningError.cancelled.description == "cancelled while waiting for this archive's development profiles")
+        #expect(GuestProvisioningError.failed(reason).description == reason)
     }
 
     /// Lays out what the host copies out of the VM: the stamped archive, the result bundle, the TestFlight notes and
