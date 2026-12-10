@@ -22,6 +22,7 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
         var polls: [[ASCBuild]]
         var pollErrors: [any Error & Sendable]
         var calls: [Call] = []
+        var unseenBuildRefusals: Int
     }
 
     private let state: Mutex<State>
@@ -33,9 +34,10 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
     /// The first polls throw `pollErrors`, in order, before `polls` are answered.
     init(
         polls: [[ASCBuild]], pollErrors: [any Error & Sendable] = [], groups: [ASCBetaGroup] = [],
-        addBuildError: ASCError? = nil, reviewError: ASCError? = nil, uploads: [ASCBuildUpload] = []
+        addBuildError: ASCError? = nil, reviewError: ASCError? = nil, uploads: [ASCBuildUpload] = [],
+        unseenBuildRefusals: Int = 0
     ) {
-        state = Mutex(State(polls: polls, pollErrors: pollErrors))
+        state = Mutex(State(polls: polls, pollErrors: pollErrors, unseenBuildRefusals: unseenBuildRefusals))
         self.uploads = uploads
         self.groups = groups
         self.addBuildError = addBuildError
@@ -43,6 +45,11 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
     }
 
     var calls: [Call] { state.withLock { $0.calls } }
+
+    /// What App Store Connect answers about a build it lists as VALID but does not know elsewhere yet.
+    static func unseenBuild(_ id: String) -> ASCError {
+        .http(status: 404, body: #"{"errors":[{"status":"404","code":"NOT_FOUND","detail":"There is no resource of type 'builds' with id '"# + id + #"'"}]}"#)
+    }
     var pollCount: Int { calls.filter { if case .builds = $0 { true } else { false } }.count }
 
     func builds(appID: String, version: String?) async throws -> [ASCBuild] {
@@ -68,7 +75,13 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
     }
 
     func addBuild(_ buildID: String, toBetaGroup groupID: String) async throws {
-        state.withLock { $0.calls.append(.addBuild(buildID: buildID, groupID: groupID)) }
+        let unseen = state.withLock {
+            $0.calls.append(.addBuild(buildID: buildID, groupID: groupID))
+            guard $0.unseenBuildRefusals > 0 else { return false }
+            $0.unseenBuildRefusals -= 1
+            return true
+        }
+        if unseen { throw Self.unseenBuild(buildID) }
         if let addBuildError { throw addBuildError }
     }
 
@@ -316,6 +329,31 @@ private final class StageLog: Sendable {
         // Progress went out as it happened: the upload was reported running before anything else finished.
         #expect(reported.all.first?.first == StepStage(name: "Upload", status: .running))
         #expect(reported.all.last == output.stages)
+    }
+
+    @Test func aBuildAppStoreConnectDoesNotKnowYetIsAddedAgain() async throws {
+        let fixture = try Fixture()
+        let client = FakeAppStoreConnect(
+            polls: [[build("b1", "VALID")]], groups: [ASCBetaGroup(id: "g1", name: "Website", isInternal: false)],
+            unseenBuildRefusals: 2)
+        var settings = TestFlightSettings()
+        settings.groups = ["Website"]
+        let output = try await fixture.run(settings, fixture.context(client: client)).get()
+        #expect(client.calls.filter { $0 == .addBuild(buildID: "b1", groupID: "g1") }.count == 3)
+        #expect(output.warnings.isEmpty)
+        #expect(output.stages?.first { $0.name == "Groups" }?.status == .succeeded)
+    }
+
+    @Test func aBuildAppStoreConnectNeverKnowsIsAWarningInTheEnd() async throws {
+        let fixture = try Fixture()
+        let client = FakeAppStoreConnect(
+            polls: [[build("b1", "VALID")]], groups: [ASCBetaGroup(id: "g1", name: "Website", isInternal: false)],
+            unseenBuildRefusals: .max)
+        var settings = TestFlightSettings()
+        settings.groups = ["Website"]
+        let output = try await fixture.run(settings, fixture.context(client: client)).get()
+        #expect(client.calls.filter { $0 == .addBuild(buildID: "b1", groupID: "g1") }.count == TestFlightAction.unseenBuildRetries + 1)
+        #expect(output.warnings == ["Groups: could not add the build to Website: There is no resource of type 'builds' with id 'b1'"])
     }
 
     @Test func aFailedUploadMarksItsStageAndFails() async throws {

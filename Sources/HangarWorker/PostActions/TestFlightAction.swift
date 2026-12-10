@@ -37,6 +37,9 @@ public enum TestFlightError: Error, Equatable, CustomStringConvertible {
 /// submission) becomes a warning on the step and the job still succeeds.
 public struct TestFlightAction: PostActionModule {
     private static let pollInterval = Duration.seconds(30)
+    /// How often, and how many times, a call App Store Connect answers with "no such build" is made again.
+    static let unseenBuildInterval = Duration.seconds(15)
+    static let unseenBuildRetries = 12
 
     enum Stage {
         static let upload = "Upload"
@@ -156,7 +159,7 @@ public struct TestFlightAction: PostActionModule {
             await progress.set(Stage.review, .running)
             context.log("submitting for beta review")
             do {
-                try await client.submitForBetaReview(buildID: build.id)
+                try await whileBuildSettles(context) { try await client.submitForBetaReview(buildID: build.id) }
                 await progress.set(Stage.review, .succeeded, "Submitted")
             } catch {
                 let reason = Self.reason(error)
@@ -226,6 +229,29 @@ public struct TestFlightAction: PostActionModule {
         return nsError.domain == NSURLErrorDomain
     }
 
+    /// Runs `operation`, and again every 15 s for up to 3 minutes while App Store Connect answers that the build does
+    /// not exist. `/v1/builds` can list a build as VALID a while before the rest of App Store Connect knows it, so
+    /// the first call after processing (adding it to a group, What to Test, the review) is sometimes refused with
+    /// "There is no resource of type 'builds' with id …" although the build is there.
+    private func whileBuildSettles(_ context: PostActionContext, _ operation: () async throws -> Void) async throws {
+        var retries = 0
+        while true {
+            do {
+                return try await operation()
+            } catch where Self.isUnseenBuild(error) && retries < Self.unseenBuildRetries {
+                retries += 1
+                context.log("App Store Connect does not know the build yet; asking again in \(Self.unseenBuildInterval.components.seconds) s")
+                try await context.clock.sleep(for: Self.unseenBuildInterval)
+            }
+        }
+    }
+
+    /// Whether App Store Connect refused a call because it does not know the build (yet).
+    static func isUnseenBuild(_ error: any Error) -> Bool {
+        guard let error = error as? ASCError, case .http(let status, _) = error, (400..<500).contains(status) else { return false }
+        return error.refusalDetail?.contains("no resource of type 'builds'") == true
+    }
+
     /// What happened to the groups: a line for the stage and the problems, one sentence each.
     struct GroupsOutcome: Equatable {
         var detail: String
@@ -260,7 +286,7 @@ public struct TestFlightAction: PostActionModule {
             }
             context.log("adding build to TestFlight group \(group.name)")
             do {
-                try await client.addBuild(build.id, toBetaGroup: group.id)
+                try await whileBuildSettles(context) { try await client.addBuild(build.id, toBetaGroup: group.id) }
                 added.append(group.name)
             } catch {
                 let reason = Self.reason(error)
@@ -294,7 +320,9 @@ public struct TestFlightAction: PostActionModule {
             var text = try String(contentsOfFile: directory + "/" + file.name, encoding: .utf8)
             while text.last?.isNewline == true { text.removeLast() }
             context.log("setting What to Test for \(file.locale)")
-            try await client.setWhatToTest(buildID: build.id, locale: file.locale, text: text)
+            try await whileBuildSettles(context) {
+                try await client.setWhatToTest(buildID: build.id, locale: file.locale, text: text)
+            }
         }
         return "Set for \(files.map(\.locale).joined(separator: ", "))"
     }
