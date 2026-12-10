@@ -1,0 +1,56 @@
+// !$*UTF8*$!
+/* The cross-project half of ArchiveShape: an XPC service the app embeds, and a tool nothing depends on. */
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXGroup section */
+		BB0000000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		BB00000000000000000000A1 /* KitHelper */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+			);
+			dependencies = (
+			);
+			name = KitHelper;
+			productName = KitHelper;
+			productType = "com.apple.product-type.xpc-service";
+		};
+		BB00000000000000000000A2 /* KitTool */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+			);
+			dependencies = (
+			);
+			name = KitTool;
+			productName = KitTool;
+			productType = "com.apple.product-type.tool";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BB0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			mainGroup = BB0000000000000000000002;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				BB00000000000000000000A1 /* KitHelper */,
+				BB00000000000000000000A2 /* KitTool */,
+			);
+		};
+/* End PBXProject section */
+	};
+	rootObject = BB0000000000000000000001 /* Project object */;
+}

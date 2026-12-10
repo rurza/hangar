@@ -1,0 +1,192 @@
+// !$*UTF8*$!
+/* A NepTunes-shaped project, cut down to what ArchiveBundleIDs reads: targets, their dependencies and the groups. */
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXContainerItemProxy section */
+		AA00000000000000000000C1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA00000000000000000000A2;
+			remoteInfo = "Shape Dock";
+		};
+		AA00000000000000000000C2 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA00000000000000000000A3;
+			remoteInfo = "Shape Widget";
+		};
+		AA00000000000000000000C3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000004 /* Kit.xcodeproj */;
+			proxyType = 1;
+			remoteGlobalIDString = BB00000000000000000000A1;
+			remoteInfo = KitHelper;
+		};
+		AA00000000000000000000C4 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA00000000000000000000A4;
+			remoteInfo = ShapeKit;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		AA0000000000000000000004 /* Kit.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = Kit.xcodeproj; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		AA0000000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				AA0000000000000000000003 /* Kit */,
+			);
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000003 /* Kit */ = {
+			isa = PBXGroup;
+			children = (
+				AA0000000000000000000004 /* Kit.xcodeproj */,
+			);
+			path = Kit;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA00000000000000000000A1 /* Shape */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+			);
+			dependencies = (
+				AA00000000000000000000B1 /* PBXTargetDependency */,
+				AA00000000000000000000B2 /* PBXTargetDependency */,
+				AA00000000000000000000B3 /* PBXTargetDependency */,
+			);
+			name = Shape;
+			productName = Shape;
+			productType = "com.apple.product-type.application";
+		};
+		AA00000000000000000000A2 /* Shape Dock */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+			);
+			dependencies = (
+			);
+			name = "Shape Dock";
+			productName = "Shape Dock";
+			productType = "com.apple.product-type.application";
+		};
+		AA00000000000000000000A3 /* Shape Widget */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+			);
+			dependencies = (
+				AA00000000000000000000B4 /* PBXTargetDependency */,
+				AA00000000000000000000B5 /* PBXTargetDependency */,
+			);
+			name = "Shape Widget";
+			productName = "Shape Widget";
+			productType = "com.apple.product-type.application";
+		};
+		AA00000000000000000000A4 /* ShapeKit */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+			);
+			dependencies = (
+			);
+			name = ShapeKit;
+			productName = ShapeKit;
+			productType = "com.apple.product-type.framework";
+		};
+		AA00000000000000000000A5 /* Unrelated */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+			);
+			dependencies = (
+			);
+			name = Unrelated;
+			productName = Unrelated;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			mainGroup = AA0000000000000000000002;
+			packageReferences = (
+				AA00000000000000000000D2 /* XCRemoteSwiftPackageReference "swift-collections" */,
+			);
+			projectDirPath = "";
+			projectReferences = (
+				{
+					ProjectRef = AA0000000000000000000004 /* Kit.xcodeproj */;
+				},
+			);
+			projectRoot = "";
+			targets = (
+				AA00000000000000000000A1 /* Shape */,
+				AA00000000000000000000A2 /* Shape Dock */,
+				AA00000000000000000000A3 /* Shape Widget */,
+				AA00000000000000000000A4 /* ShapeKit */,
+				AA00000000000000000000A5 /* Unrelated */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXTargetDependency section */
+		AA00000000000000000000B1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA00000000000000000000A2 /* Shape Dock */;
+			targetProxy = AA00000000000000000000C1 /* PBXContainerItemProxy */;
+		};
+		AA00000000000000000000B2 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA00000000000000000000A3 /* Shape Widget */;
+			targetProxy = AA00000000000000000000C2 /* PBXContainerItemProxy */;
+		};
+		AA00000000000000000000B3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = KitHelper;
+			targetProxy = AA00000000000000000000C3 /* PBXContainerItemProxy */;
+		};
+		AA00000000000000000000B4 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA00000000000000000000A4 /* ShapeKit */;
+			targetProxy = AA00000000000000000000C4 /* PBXContainerItemProxy */;
+		};
+		AA00000000000000000000B5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			productRef = AA00000000000000000000D1 /* Collections */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		AA00000000000000000000D2 /* XCRemoteSwiftPackageReference "swift-collections" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-collections";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.1.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA00000000000000000000D1 /* Collections */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA00000000000000000000D2 /* XCRemoteSwiftPackageReference "swift-collections" */;
+			productName = Collections;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = AA0000000000000000000001 /* Project object */;
+}

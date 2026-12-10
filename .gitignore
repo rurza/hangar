@@ -2,3 +2,6 @@
 *.xcodeproj
 .swiftpm/
 .DS_Store
+
+# Xcode projects that are test fixtures
+!Tests/HangarWorkerTests/Fixtures/**/*.xcodeproj
