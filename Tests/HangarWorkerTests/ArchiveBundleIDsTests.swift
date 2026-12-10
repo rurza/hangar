@@ -215,6 +215,30 @@ import Testing
         #expect(runner.commands.count == 6)
     }
 
+    /// Throws `error` for every command, as `LiveProcessRunner` does when xcodebuild cannot be started.
+    struct ThrowingRunner: ProcessRunner {
+        var error: any Error
+        func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws
+            -> ProcessOutcome
+        { throw error }
+    }
+
+    @Test func xcodebuildThatCannotStartFallsBackButCancellationEndsTheListing() async throws {
+        let checkout = try Self.checkout()
+        let launch = CocoaError(.fileNoSuchFile)
+        let listed = try await ArchiveBundleIDs.list(
+            workflow: Self.projectWorkflow, action: Self.action, repository: checkout, developerDir: Self.developerDir,
+            environment: [:], runner: ThrowingRunner(error: launch))
+        let reason = "could not run xcodebuild -showBuildSettings: \(launch.localizedDescription)"
+        #expect(listed == .failure(.init(reason: reason)))
+
+        await #expect(throws: CancellationError.self) {
+            try await ArchiveBundleIDs.list(
+                workflow: Self.projectWorkflow, action: Self.action, repository: checkout,
+                developerDir: Self.developerDir, environment: [:], runner: ThrowingRunner(error: CancellationError()))
+        }
+    }
+
     @Test func failuresFallBackAndTooManyThrows() async throws {
         let checkout = try Self.checkout()
 

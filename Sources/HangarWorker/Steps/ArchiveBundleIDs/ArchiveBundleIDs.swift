@@ -81,8 +81,8 @@ enum ArchiveBundleIDs {
     }
 
     /// The bundle IDs the archive of `action` signs: the scheme's archive targets and everything they depend on, as
-    /// Xcode resolves them. `.failure` when they cannot be listed; throws `TooManyBundleIDs` when there are more than
-    /// Hangar provides profiles for.
+    /// Xcode resolves them. `.failure` when they cannot be listed (xcodebuild failing to start included); throws
+    /// only `TooManyBundleIDs` when there are more than Hangar provides profiles for, and `CancellationError`.
     static func list(
         workflow: Workflow, action: WorkflowAction, repository: String, developerDir: String,
         environment: [String: String], runner: any ProcessRunner
@@ -143,7 +143,16 @@ enum ArchiveBundleIDs {
                 project: project, targets: targets, configuration: configuration, developerDir: developerDir,
                 environment: environment)
             // The JSON stays out of the job's log.
-            let outcome = try await runner.run(command, onLine: { _ in })
+            let outcome: ProcessOutcome
+            do {
+                outcome = try await runner.run(command, onLine: { _ in })
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // xcodebuild could not be started: the archive asks by name instead.
+                let reason = "could not run xcodebuild -showBuildSettings: \(error.localizedDescription)"
+                return .failure(ListingFailure(reason: reason))
+            }
             guard outcome.exitCode == 0 else {
                 return .failure(
                     ListingFailure(reason: "xcodebuild -showBuildSettings exited with status \(outcome.exitCode)"))
