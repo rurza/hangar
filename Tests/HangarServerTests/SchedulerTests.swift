@@ -201,7 +201,7 @@ import Testing
         let pinned = job(pinned: paused.id)
         let pinnedPlan = Scheduler.plan(jobs: [pinned], machines: [paused, laptop], minFreeDiskGB: 20)
         #expect(pinnedPlan.assignments.isEmpty)
-        #expect(pinnedPlan.waiting[pinned.id] == ["Mini": [.paused], "MacBook": [.notPinned]])
+        #expect(pinnedPlan.waiting[pinned.id] == ["Mini": [.paused]])
     }
 
     @Test func pausedComesFirstAndOtherReasonsStillShow() {
@@ -310,10 +310,13 @@ import Testing
         let queued = job(pinned: pinnedMachine.id)
         let plan = Scheduler.plan(jobs: [queued], machines: [other, pinnedMachine], minFreeDiskGB: 20)
         #expect(plan.assignments.isEmpty)
-        #expect(plan.waiting[queued.id] == ["Mac mini": [.busy], "MacBook Pro": [.notPinned]])
-        #expect(
-            Scheduler.queueNote(plan.waiting[queued.id]!)
-                == "Mac mini: busy; MacBook Pro: job is pinned to another machine")
+        // Only its own Mac is named: the other one is not what it waits for.
+        #expect(plan.waiting[queued.id] == ["Mac mini": [.busy]])
+        #expect(Scheduler.queueNote(plan.waiting[queued.id]!) == "Mac mini: busy")
+        // Its Mac removed: every other Mac says why it can't take the job, rather than "no machines registered".
+        let orphan = job(pinned: UUID())
+        #expect(Scheduler.plan(jobs: [orphan], machines: [other], minFreeDiskGB: 20).waiting[orphan.id]
+            == ["MacBook Pro": [.notPinned]])
 
         let free = machine("Mac mini")
         let pinnedToFree = job(pinned: free.id)

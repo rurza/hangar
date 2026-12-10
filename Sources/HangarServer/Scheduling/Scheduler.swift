@@ -182,7 +182,10 @@ public enum Scheduler {
                 if blockers.isEmpty { eligible.append(index) } else { reasons[machine.name] = blockers }
             }
             guard let best = eligible.min(by: { rank(machines[$0]) < rank(machines[$1]) }) else {
-                plan.waiting[job.id] = reasons
+                // A pinned job waits for its Mac only: the others' "pinned to another machine" reads as if they were
+                // the ones it waits for. Kept when its Mac is gone, so the note still says why nothing takes it.
+                let pinnedMachine = reasons.filter { $0.value != [.notPinned] }
+                plan.waiting[job.id] = pinnedMachine.isEmpty ? reasons : pinnedMachine
                 continue
             }
             plan.assignments.append(Assignment(jobID: job.id, machineID: machines[best].id))
