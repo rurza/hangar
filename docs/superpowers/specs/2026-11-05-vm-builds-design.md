@@ -765,6 +765,20 @@ something open, the slice decided as follows.
     will not sign ad hoc (`CODE_SIGN_IDENTITY=-` still "requires a provisioning profile"), and an unsigned one
     (`CODE_SIGNING_ALLOWED=NO`) carries no entitlements, which the export takes from the archive's signature. So
     the guest has to sign with a real profile.
+
+    *Amended 2026-12-10* ([development profiles for the bundle IDs an archive signs](2026-12-10-archive-bundle-ids-design.md)):
+    the host no longer asks before the VM boots, and the job bundle carries no profiles or development key. The
+    guest asks mid-job, in the archive step after package resolution, for the bundle IDs Xcode lists: the scheme's
+    archive targets and every target they depend on (read from the scheme and project files, cross-project
+    dependencies inside the checkout included, package products left out), with each one's bundle ID and product
+    type resolved by `xcodebuild -showBuildSettings` for the scheme's archive configuration. Applications, app
+    extensions, XPC services, system and driver extensions and watch apps are kept; at most 64 IDs, more fails the
+    step. It prints one `hangar-provisioning {json}` line and waits up to 10 minutes for the reply on standard
+    input (then the step fails), where `cancel` still ends the job at once. The host relays that one request (a
+    second is ignored) to `POST /worker/jobs/{id}/provisioning` with its machine token and writes the answer back.
+    When Xcode cannot list the IDs (no scheme file, `xcodebuild` fails, nothing usable comes back), the guest logs
+    why and the request goes without a list, which gets the guess by name above (with `<id>-*` too, since
+    2026-12-10). Installing the profiles and the `-xcconfig` are unchanged.
 21. **The development key is the fallback, and only that** *(2026-11-06, owner's call)*. Settings › Development
     Key holds an optional second team key. The server refuses an individual key, its own key, and a key that can
     list the team's users (an Admin key). It comes with the provisioning answer only when a profile is missing; the
@@ -786,6 +800,20 @@ something open, the slice decided as follows.
       key is not an Admin key (it cannot list users); it cannot tell App Manager from Developer without trying a
       write. Use the Developer role, and keep the key unset unless a profile cannot be provided otherwise. *(Still
       to confirm against Apple's page, see* Manual verification *item 22.)*
+
+    *Amended 2026-12-10* ([development profiles for the bundle IDs an archive signs](2026-12-10-archive-bundle-ids-design.md)):
+    an iOS, tvOS, visionOS or watchOS archive with neither a profile nor the key now fails in the archive step,
+    after the VM has booted and checked out and before `xcodebuild archive`, naming each missing bundle ID and why.
+    The "not reported missing" limit is gone for a request with a list: a listed ID not registered for the team is
+    missing ("not registered for this team — register it in Certificates, Identifiers & Profiles"), and on macOS
+    only a note, since a helper without restricted entitlements signs with the certificate alone. A listed ID that
+    belongs to another app (the team's App Store Connect app whose bundle ID is its longest match by `<id>`,
+    `<id>.*` or `<id>-*`) is refused and missing ("belongs to <app>"), so a build cannot take another app's
+    profiles by naming them. With a list, the key comes only when a missing ID is one of this app's own and no
+    listed ID was refused: a made-up ID does not summon it, and a refused one cannot have Xcode create the profile
+    the server just refused. A request that fails as a whole (no App Store Connect key, an individual key, no
+    certificate or one App Store Connect does not list, no App Store Connect app, App Store Connect unreachable, a
+    worker's own identity) and a guess by name with anything missing still bring it, as before.
 22. **The guest's identity cannot be exported** *(2026-11-06, security review H1)*. `security import -x` is
     ignored for a `.p12`: on macOS 27.2, with a throwaway keychain, the key exported again byte for byte. So the
     guest splits the `.p12` with `/usr/bin/openssl` (passwords on standard input), imports the private key alone as
