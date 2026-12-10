@@ -306,7 +306,7 @@ public struct VMJobRunner: JobRunning {
     /// watches for a cancel, the timeout and the VM stopping.
     func runGuest(
         _ assignment: JobAssignment, vm: RunningVM, image: VMImage, user: String, relayPort: UInt16, token: String,
-        identity: GuestIdentity?, useServerIdentity: Bool = true, cancelled: @escaping @Sendable () -> Bool,
+        identity: GuestIdentity?, useServerIdentity: Bool, cancelled: @escaping @Sendable () -> Bool,
         stopReason: @escaping @Sendable () -> String?
     ) async -> Outcome {
         let jobID = assignment.job.id
