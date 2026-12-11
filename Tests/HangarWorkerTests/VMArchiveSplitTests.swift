@@ -331,6 +331,24 @@ final class FetchingRunner: ProcessRunner {
     }
 }
 
+@Suite struct GuestSigningProblemTests {
+    static let missing = [MissingProfile(bundleID: "Demo", reason: "App Store Connect could not be asked: timed out")]
+    static let key = AppStoreConnectKey(keyID: "DEV1", issuerID: "issuer", privateKey: "DEVPEM")
+
+    /// A Mac archive signs without profiles, unless App Store Connect did not answer: then it fails before Xcode
+    /// (build 400000000105 of NepTunes failed three minutes later on every App Group target instead).
+    @Test(arguments: [
+        (platform: Platform.macOS, unreachable: true, key: nil as AppStoreConnectKey?, fails: true),
+        (platform: .macOS, unreachable: true, key: key, fails: false),
+        (platform: .macOS, unreachable: false, key: nil, fails: false),
+        (platform: .iOS, unreachable: false, key: nil, fails: true),
+    ])
+    func whenAnArchiveCannotSign(platform: Platform, unreachable: Bool, key: AppStoreConnectKey?, fails: Bool) {
+        let provisioning = JobProvisioning(missing: Self.missing, developmentKey: key, appStoreConnectUnreachable: unreachable)
+        #expect((JobRunner.GuestSigning.problem(provisioning, platform: platform) != nil) == fails)
+    }
+}
+
 @Suite(.timeLimit(.minutes(1))) struct GuestCopyTests {
     static func root() throws -> String {
         let root = NSTemporaryDirectory() + "hangar-copy-" + UUID().uuidString + "/Demo.xcarchive"

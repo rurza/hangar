@@ -39,6 +39,8 @@ public actor DevelopmentProfileService {
     let knownApps: @Sendable () throws -> [App]
     let factory: @Sendable (ASCCredentials) -> any AppStoreConnectClient
     let now: @Sendable () -> Date
+    /// Waits between the tries of a request App Store Connect did not answer.
+    let clock: any Clock<Duration>
     private let logger = Logger(label: "app.hangar.server.profiles")
     private var inFlight: [String: Task<JobProvisioning, Never>] = [:]
 
@@ -46,7 +48,8 @@ public actor DevelopmentProfileService {
         credentials: @escaping @Sendable () throws -> ASCCredentials?,
         developmentKey: @escaping @Sendable () throws -> AppStoreConnectKey?,
         identity: @escaping @Sendable () throws -> SigningIdentityInfo?, knownApps: @escaping @Sendable () throws -> [App],
-        factory: @escaping @Sendable (ASCCredentials) -> any AppStoreConnectClient, now: @escaping @Sendable () -> Date
+        factory: @escaping @Sendable (ASCCredentials) -> any AppStoreConnectClient, now: @escaping @Sendable () -> Date,
+        clock: any Clock<Duration> = ContinuousClock()
     ) {
         self.credentials = credentials
         self.developmentKey = developmentKey
@@ -54,6 +57,7 @@ public actor DevelopmentProfileService {
         self.knownApps = knownApps
         self.factory = factory
         self.now = now
+        self.clock = clock
     }
 
     /// The profile type a platform's archive signs with.
@@ -115,17 +119,40 @@ public actor DevelopmentProfileService {
         return identifiers.sorted().filter { seen.insert($0.lowercased()).inserted }
     }
 
+    /// How long to wait before each new try when App Store Connect did not answer. Each request may itself take
+    /// URLSession's 60 s, and the worker gives up on the whole answer after 300 s.
+    static let unansweredRetryDelays: [Duration] = [.seconds(5), .seconds(15)]
+
+    /// Whether App Store Connect did not answer `error`'s request (no connection, a timeout, a 5xx), so that asking
+    /// again may work; a refusal (4xx) or an answer Hangar cannot read will not.
+    static func isUnanswered(_ error: any Error) -> Bool {
+        if case ASCError.http(let status, _) = error { return status >= 500 }
+        return (error as NSError).domain == NSURLErrorDomain
+    }
+
     private func lookUp(app: App, platform: Platform, useServerIdentity: Bool, listed: [String]?) async -> JobProvisioning {
         var result: JobProvisioning
-        let keyMayCome: Bool
-        do {
-            (result, keyMayCome) = try await profiles(
-                app: app, platform: platform, useServerIdentity: useServerIdentity, listed: listed)
-        } catch {
-            result = JobProvisioning(missing: [
-                MissingProfile(bundleID: app.name, reason: "App Store Connect could not be asked: \(Self.reason(error))")
-            ])
-            keyMayCome = true
+        var keyMayCome: Bool
+        var delays = Self.unansweredRetryDelays[...]
+        while true {
+            do {
+                (result, keyMayCome) = try await profiles(
+                    app: app, platform: platform, useServerIdentity: useServerIdentity, listed: listed)
+            } catch {
+                let unanswered = Self.isUnanswered(error)
+                if unanswered, let delay = delays.popFirst() {
+                    logger.warning(
+                        "App Store Connect did not answer \(app.slug)’s request for development profiles (\(Self.reason(error))); asking again in \(delay)",
+                        metadata: ["app": "\(app.slug)"])
+                    try? await clock.sleep(for: delay)
+                    continue
+                }
+                result = JobProvisioning(
+                    missing: [MissingProfile(bundleID: app.name, reason: "App Store Connect could not be asked: \(Self.reason(error))")],
+                    appStoreConnectUnreachable: unanswered)
+                keyMayCome = true
+            }
+            break
         }
         if keyMayCome {
             do {

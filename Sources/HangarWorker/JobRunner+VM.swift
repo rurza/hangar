@@ -56,10 +56,15 @@ extension JobRunner {
         }
 
         /// Why an archive cannot sign with `provisioning`, or nil when it can: an iOS-family archive with a profile
-        /// missing and no development key would only fail in Xcode. A Mac app may sign without a profile.
+        /// missing and no development key would only fail in Xcode. A Mac app may sign without a profile, unless
+        /// App Store Connect could not be reached: then nothing was looked up, not even the team.
         public static func problem(_ provisioning: JobProvisioning, platform: Platform) -> String? {
-            guard !provisioning.missing.isEmpty, provisioning.developmentKey == nil, platform != .macOS else { return nil }
+            guard !provisioning.missing.isEmpty, provisioning.developmentKey == nil else { return nil }
             let reasons = provisioning.missing.map { "\($0.bundleID): \($0.reason)" }.joined(separator: "; ")
+            if provisioning.appStoreConnectUnreachable {
+                return "Hangar could not get this archive's development profiles because App Store Connect did not answer (\(reasons)): start the build again"
+            }
+            guard platform != .macOS else { return nil }
             return "Hangar has no development profile for this archive (\(reasons)), and no development key came with it: fix that, or add a development key in Settings › App Store Connect (it never comes for another app's bundle ID or one outside this app's)"
         }
 

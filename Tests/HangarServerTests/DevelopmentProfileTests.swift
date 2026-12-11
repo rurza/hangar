@@ -1,3 +1,4 @@
+import Clocks
 import Foundation
 import HangarAppStoreConnect
 import HangarCore
@@ -18,6 +19,8 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         var refuseCreate: Set<String> = []
         var listsUsers = false
         var bundleIDsStatus: Int?
+        /// How many of the next bundle ID requests time out, as when App Store Connect does not answer.
+        var unansweredBundleIDRequests = 0
         var calls: [String] = []
         var created: [(name: String, type: ASCDevelopmentProfileType, bundle: String, certificates: [String], devices: [String])] = []
     }
@@ -45,6 +48,10 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
     func bundleIdentifiers() async throws -> [ASCBundleIdentifier] {
         try state.withLock {
             $0.calls.append("bundleIds")
+            if $0.unansweredBundleIDRequests > 0 {
+                $0.unansweredBundleIDRequests -= 1
+                throw URLError(.timedOut)
+            }
             if let status = $0.bundleIDsStatus { throw ASCError.http(status: status, body: "FORBIDDEN") }
             return $0.bundleIDs
         }
@@ -124,7 +131,7 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
     ) -> DevelopmentProfileService {
         DevelopmentProfileService(
             credentials: { credentials }, developmentKey: { developmentKey }, identity: { identity },
-            knownApps: { knownApps }, factory: { _ in asc }, now: { Self.now })
+            knownApps: { knownApps }, factory: { _ in asc }, now: { Self.now }, clock: ImmediateClock())
     }
 
     @Test func itUsesExistingProfilesWithHangarsCertificateAndCreatesOnlyTheMissingOnes() async {
@@ -464,6 +471,30 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         #expect(JobProvisioningRequest.isValidBundleID(String(repeating: "a", count: 255)))
         #expect(!JobProvisioningRequest.isValidBundleID(String(repeating: "a", count: 256)))
         #expect(JobProvisioningRequest.maximumBundleIDs == 64)
+    }
+
+    /// Build 400000000105 of NepTunes: one timeout from App Store Connect, and the Mac archive signed without
+    /// profiles and failed in Xcode. Two unanswered requests are asked again; a third, or a refusal, is final.
+    @Test(arguments: [
+        (unanswered: 2, status: nil as Int?, profiles: ["com.acme.legilo", "com.acme.legilo.widget"], unreachable: false),
+        (unanswered: 3, status: nil, profiles: [], unreachable: true),
+        (unanswered: 0, status: 403, profiles: [], unreachable: false),
+    ])
+    func appStoreConnectIsAskedAgainOnlyWhenItDidNotAnswer(
+        unanswered: Int, status: Int?, profiles: [String], unreachable: Bool
+    ) async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        state.unansweredBundleIDRequests = unanswered
+        state.bundleIDsStatus = status
+        let result = await service(ProvisioningASC(state)).provision(app: Self.app, platform: .iOS, useServerIdentity: true)
+        #expect(result.profiles.map(\.bundleID) == profiles)
+        #expect(result.appStoreConnectUnreachable == unreachable)
+    }
+
+    @Test func anOlderServersAnswerReachedAppStoreConnect() throws {
+        let answer = try JSONDecoder().decode(JobProvisioning.self, from: Data(#"{"profiles":[],"missing":[],"notes":[]}"#.utf8))
+        #expect(!answer.appStoreConnectUnreachable)
     }
 
     @Test func aRequestWithoutAListDecodesAsTheGuess() throws {

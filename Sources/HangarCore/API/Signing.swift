@@ -207,15 +207,31 @@ public struct JobProvisioning: Codable, Equatable, Sendable {
     /// The team of the certificate the profiles hold: targets without a profile (package resource bundles, macros)
     /// sign with the identity alone, and Xcode wants a team for that.
     public var teamID: String?
+    /// App Store Connect could not be reached (a network error or a 5xx, even after the server asked again), so
+    /// nothing was looked up. Signing without profiles would only fail later in Xcode, so the guest fails its
+    /// archive step at once, Mac apps too. False in an older server's answer, which has no such key.
+    public var appStoreConnectUnreachable: Bool
 
     public init(
         profiles: [JobProvisioningProfile] = [], missing: [MissingProfile] = [], developmentKey: AppStoreConnectKey? = nil,
-        notes: [String] = [], teamID: String? = nil
+        notes: [String] = [], teamID: String? = nil, appStoreConnectUnreachable: Bool = false
     ) {
         self.profiles = profiles
         self.missing = missing
         self.developmentKey = developmentKey
         self.notes = notes
         self.teamID = teamID
+        self.appStoreConnectUnreachable = appStoreConnectUnreachable
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            profiles: try container.decode([JobProvisioningProfile].self, forKey: .profiles),
+            missing: try container.decode([MissingProfile].self, forKey: .missing),
+            developmentKey: try container.decodeIfPresent(AppStoreConnectKey.self, forKey: .developmentKey),
+            notes: try container.decode([String].self, forKey: .notes),
+            teamID: try container.decodeIfPresent(String.self, forKey: .teamID),
+            appStoreConnectUnreachable: try container.decodeIfPresent(Bool.self, forKey: .appStoreConnectUnreachable) ?? false)
     }
 }

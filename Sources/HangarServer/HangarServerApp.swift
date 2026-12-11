@@ -117,7 +117,8 @@ public struct HangarServerApp: Sendable {
             credentials: { try Self.appStoreConnectCredentials(keys: ascKeys) },
             developmentKey: { try ascKeys.key(.development) },
             identity: { [repository = signing.repository] in try repository.info() },
-            knownApps: { [apps] in try apps.all() }, factory: appStoreConnectFactory, now: now)
+            knownApps: { [apps] in try apps.all() }, factory: appStoreConnectFactory, now: now,
+            clock: clock)
         numbers = BuildNumberService(
             repository: builds,
             sources: numberSources ?? { try Self.defaultNumberSources(keys: ascKeys, factory: appStoreConnectFactory) })
