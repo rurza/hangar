@@ -49,7 +49,7 @@ The image itself holds only what a job needs: macOS, the Xcode, a standard user 
 
 ## When Xcode is updated
 
-The App Store replaces `/Applications/Xcode.app` in place. Running VM jobs are unaffected: each image has its own copy. Builds keep using the image's Xcode, and the Mac's card says "Xcode 27.3 on this Mac has no VM image yet" with the command that builds one: the same `vm setup`, which now only builds the image and restarts the worker. **Pause Builds** first and let a running build finish, since the worker restarts at the end. A workflow pinned to an older `xcode:` keeps using its image until you remove it: `~/.local/bin/hangar-worker vm image remove xcode-27.2`.
+The App Store replaces `/Applications/Xcode.app` in place. Running VM jobs are unaffected: each image has its own copy. Builds keep using the image's Xcode; only an archive's export runs on the Mac itself, with its newer Xcode when the workflow's version is gone. And the Mac's card says "Xcode 27.3 on this Mac has no VM image yet" with the command that builds one: the same `vm setup`, which now only builds the image and restarts the worker. **Pause Builds** first and let a running build finish, since the worker restarts at the end. A workflow pinned to an older `xcode:` keeps using its image until you remove it: `~/.local/bin/hangar-worker vm image remove xcode-27.2`.
 
 ## How VM builds work
 

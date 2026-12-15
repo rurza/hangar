@@ -14,6 +14,13 @@ public enum XcodeVersion {
             .max { components($0.version).lexicographicallyPrecedes(components($1.version)) }
     }
 
+    /// The highest installed version, when it is higher than `version`.
+    public static func newest(_ installed: [InstalledXcode], after version: String) -> InstalledXcode? {
+        installed
+            .filter { components(version).lexicographicallyPrecedes(components($0.version)) }
+            .max { components($0.version).lexicographicallyPrecedes(components($1.version)) }
+    }
+
     /// "27.2.1" → [27, 2, 1], for ordering versions.
     public static func components(_ version: String) -> [Int] {
         version.split(separator: ".").map { Int($0) ?? 0 }

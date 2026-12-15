@@ -256,13 +256,15 @@ extension JobRunner {
         return result
     }
 
-    /// This Mac's Xcode for the workflow and an environment of its own: none of the job's variables.
+    /// The Xcode that exports and an environment of its own: none of the job's variables. The archive is already built
+    /// with the image's Xcode, so when an update replaced that version on this Mac, a newer one exports it.
     private func prepareHostExport(
         _ assignment: JobAssignment, layout: WorkspaceLayout, log: @escaping @Sendable (String) -> Void
     ) async throws -> Prepared {
-        guard let xcode = XcodeVersion.best(try await locator.installed(), requested: assignment.workflow.xcode) else {
-            throw PreparationError.xcodeNotInstalled(assignment.workflow.xcode)
-        }
+        let requested = assignment.workflow.xcode
+        let installed = try await locator.installed()
+        guard let xcode = XcodeVersion.best(installed, requested: requested) ?? XcodeVersion.newest(installed, after: requested)
+        else { throw PreparationError.xcodeNotInstalled(requested) }
         log("exporting on \(machineName) with Xcode \(xcode.version) (\(xcode.build)), outside the VM")
         guard let key = assignment.appStoreConnectKey else { throw PreparationError.appStoreConnectKeyMissing }
         for directory in [layout.temporaryRoot, layout.temporary] {

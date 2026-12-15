@@ -80,12 +80,15 @@ final class FetchingRunner: ProcessRunner {
         let launcher: FakeSessionLauncher
         let applications = NSTemporaryDirectory() + "hangar-vm-apps-" + UUID().uuidString
 
-        init(script: @escaping @Sendable (FakeGuestSession, String) -> Void = VMArchiveSplitTests.handingOff) throws {
+        init(
+            hostXcode: String = "27.2",
+            script: @escaping @Sendable (FakeGuestSession, String) -> Void = VMArchiveSplitTests.handingOff
+        ) throws {
             fixture = try VMFixture()
             try fixture.saveSlot(0)
             launcher = FakeSessionLauncher(script: script)
             try XcodeLocatorTests.makeXcode(
-                in: URL(fileURLWithPath: applications), name: "Xcode.app", version: "27.2", build: "27C100")
+                in: URL(fileURLWithPath: applications), name: "Xcode.app", version: hostXcode, build: "27C100")
         }
 
         func jobRunner() -> VMJobRunner {
@@ -157,6 +160,24 @@ final class FetchingRunner: ProcessRunner {
         #expect(try JSONCoding.decoder.decode(GuestJobBundle.self, from: Data(bundleLine.utf8)).assignment.appStoreConnectKey == nil)
         #expect(setup.connection.revoked == [assignment.job.id])
         #expect((try? FileManager.default.contentsOfDirectory(atPath: setup.fixture.storage.jobs)) ?? [] == [])
+    }
+
+    /// The App Store replaces the Mac's Xcode in place while the image keeps the workflow's.
+    @Test func aNewerXcodeOnTheHostExportsTheImagesArchive() async throws {
+        let setup = try Setup(hostXcode: "27.10")
+        defer { setup.cleanUp() }
+        let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.status == .succeeded, "\(result)")
+        let export = try #require(setup.runner.commands.first { $0.arguments.contains("-exportArchive") })
+        #expect(export.environment["DEVELOPER_DIR"] == setup.applications + "/Xcode.app/Contents/Developer")
+    }
+
+    @Test func anOlderXcodeOnTheHostDoesNotExport() async throws {
+        let setup = try Setup(hostXcode: "27.1")
+        defer { setup.cleanUp() }
+        let result = await setup.jobRunner().run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.failureReason == "Xcode 27.2 not installed")
+        #expect(!setup.runner.commands.contains { $0.arguments.contains("-exportArchive") })
     }
 
     @Test func anArchiveWithALinkOutOfItIsNotExported() async throws {
