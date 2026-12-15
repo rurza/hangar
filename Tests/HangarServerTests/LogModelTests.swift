@@ -70,6 +70,58 @@ import Testing
             """)
     }
 
+    @Test func warningsInDownloadedPackagesAreNotesAndTheirErrorsStayErrors() throws {
+        let packages = "/Users/adam/Library/Application Support/Hangar/worker/workspaces/legilo/DerivedData/SourcePackages"
+        let output = try Self.run("[]", """
+            ['\(packages)/checkouts/mlx-swift/Source/Cmlx/utils.h:80:3: warning: inline variables are a C++17 extension',
+             '\(packages)/checkouts/swift-issue-reporting/Package.swift: Product: ld: warning: building for macOS-12.0',
+             '\(packages)/checkouts/mlx-swift/Source/Cmlx/utils.h:80:3: error: unknown type name',
+             '\(Self.repo)/Packages/LegiloKit/Sources/A.swift:1:2: warning: unused',
+             "\(Self.repo)/App/A.swift:1:2: warning: see '/x/SourcePackages/checkouts/y'"].map(lineKind).join(',')
+            """)
+        #expect(output == "note,note,error,warning,warning")
+    }
+
+    @Test func aRepeatedWarningCountsOncePerStep() throws {
+        let output = try Self.run("[]", """
+            (() => {
+              const warning = '\(Self.repo)/App/Shared.h:3:1: warning: unused';
+              const line = (step, text) => ({ t: '', step, line: text });
+              const log = createLog();
+              appendEntries(log, [line('archive', warning), line('archive', warning)]);
+              appendEntries(log, [line('archive', warning), line('archive', 'ld: warning: x'), line('archive', 'ld: warning: x'), line('export', warning)]);
+              return [log.steps.map((s) => `${s.name}:${s.warnings}`).join(' '), issueTotals(log).warnings,
+                issuePositions(log, 'warning').map((p) => `${p.step}#${p.index}`).join(' ')].join('\\n');
+            })()
+            """)
+        #expect(output == """
+            archive:3 export:1
+            4
+            archive#0 archive#3 archive#4 export#0
+            """)
+    }
+
+    @Test func aRepeatTakesThePlaceOfItsWarningDroppedFromALongLog() throws {
+        let output = try Self.run("[]", """
+            (() => {
+              const warning = { t: '', step: 'archive', line: '\(Self.repo)/App/Shared.h:3:1: warning: unused' };
+              const plain = (count) => Array.from({ length: count }, () => ({ t: '', step: 'archive', line: 'x' }));
+              const log = createLog();
+              const state = () => `${issueTotals(log).warnings}:${issuePositions(log, 'warning').map((p) => p.index).join(' ')}`;
+              appendEntries(log, [warning, ...plain(9), warning, ...plain(STEP_LINE_LIMIT - 11)]);
+              const states = [state()];
+              appendEntries(log, plain(1));
+              states.push(state());
+              appendEntries(log, plain(10));
+              states.push(state());
+              appendEntries(log, [warning]);
+              states.push(state());
+              return states.join(', ');
+            })()
+            """)
+        #expect(output == "1:0, 1:10, 0:, 1:50011")
+    }
+
     @Test func failedStepOpensAndRunningStepWhileTheJobRuns() throws {
         let output = try Self.run(Self.entries, """
             (() => {

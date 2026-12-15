@@ -5,11 +5,16 @@
 const TASK_MARKER = '▸ ';
 /** Lines a step keeps in memory; older ones are dropped (the full log has them). */
 const STEP_LINE_LIMIT = 50000;
+/** A diagnostic in a package Xcode downloaded (its path starts the line): code the app's developer cannot change. */
+const DEPENDENCY_DIAGNOSTIC = /^\/[^:]*\/SourcePackages\/(?:checkouts|registry|artifacts)\//;
+/** A diagnostic that names its place (`/path/File.h:3:1: …`), so the same line again is the same diagnostic. */
+const LOCATED_DIAGNOSTIC = /^\/.*?:\d+:\d+: /;
 
 /**
  * A line's kind: `task` (a `▸` line), `error`, `warning` and `note` (a diagnostic's first line, which the counts and
  * jump links use), `failed` and `succeeded` (xcodebuild's `** … **` banners), `excerpt` (a compiler's source excerpt
- * under a diagnostic), or `plain`.
+ * under a diagnostic), or `plain`. A warning in a downloaded package is a `note`: it stays in the log, uncounted. An
+ * error there is still an error, because it fails the build.
  */
 function lineKind(text) {
   if (text.startsWith(TASK_MARKER)) return 'task';
@@ -18,6 +23,7 @@ function lineKind(text) {
   // A diagnostic starts at the line's start: `error: …`, `File.swift:1:2: error: …`, `clang: error: …`. Indented
   // or excerpt lines (`   |  `- error: …`) repeat it and are not counted again.
   const diagnostic = /^(?:[^\s|][^|]*?: )?(fatal error|error|warning|note): /.exec(text);
+  if (diagnostic?.[1] === 'warning' && DEPENDENCY_DIAGNOSTIC.test(text)) return 'note';
   if (diagnostic) return diagnostic[1] === 'fatal error' ? 'error' : diagnostic[1];
   if (/^Test Case '.*' failed/.test(text) || /^✗ /.test(text) || /^✘ /.test(text)) return 'error';
   if (/^\s*\d*\s+\|/.test(text)) return 'excerpt';
@@ -38,7 +44,9 @@ function createLog() {
 
 /**
  * Adds stream entries (`{t, step, line}`) to `log` and returns the names of the steps that changed, in order. A
- * step keeps at most `STEP_LINE_LIMIT` lines, counting those it dropped in `dropped`.
+ * step keeps at most `STEP_LINE_LIMIT` lines, counting those it dropped in `dropped`. A warning with a
+ * file location counts once per step, as in Xcode: the compiler prints one in a header again for every file that
+ * includes it, and the repeats are notes. One without (the linker's) may be another target's, and counts each time.
  */
 function appendEntries(log, entries) {
   const changed = [];
@@ -47,11 +55,15 @@ function appendEntries(log, entries) {
     const name = typeof entry.step === 'string' ? entry.step : '';
     let step = log.byName[name];
     if (!step) {
-      step = { name, lines: [], errors: 0, warnings: 0, dropped: 0, nextIndex: 0 };
+      step = { name, lines: [], errors: 0, warnings: 0, dropped: 0, nextIndex: 0, seenWarnings: new Set() };
       log.byName[name] = step;
       log.steps.push(step);
     }
-    const kind = lineKind(entry.line);
+    let kind = lineKind(entry.line);
+    if (kind === 'warning' && LOCATED_DIAGNOSTIC.test(entry.line)) {
+      if (step.seenWarnings.has(entry.line)) kind = 'note';
+      else step.seenWarnings.add(entry.line);
+    }
     step.lines.push({ index: step.nextIndex, t: entry.t, text: entry.line, kind });
     step.nextIndex += 1;
     if (kind === 'error') step.errors += 1;
@@ -61,7 +73,16 @@ function appendEntries(log, entries) {
       step.dropped += removed.length;
       for (const line of removed) {
         if (line.kind === 'error') step.errors -= 1;
-        if (line.kind === 'warning') step.warnings -= 1;
+        if (line.kind === 'warning') {
+          // A repeat still in the log takes the dropped line's place.
+          const repeat = step.seenWarnings.has(line.text) && step.lines.find((other) => other.text === line.text);
+          if (repeat) {
+            repeat.kind = 'warning';
+          } else {
+            step.warnings -= 1;
+            step.seenWarnings.delete(line.text);
+          }
+        }
       }
     }
     if (!changed.includes(name)) changed.push(name);
