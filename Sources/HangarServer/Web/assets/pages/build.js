@@ -11,6 +11,7 @@ import {
   appendEntries, countLabel, createLog, defaultOpenSteps, displayText, issuePositions, issueTotals, lineSegments, visibleLines,
 } from '../log-model.js';
 import { appIcon } from './apps.js';
+import { openDeploySheet } from './deploy.js';
 import { platformName } from '../workflow-summary.js';
 
 const FULL_LOG = 'full-log.txt';
@@ -201,7 +202,7 @@ export async function buildPage(params, context) {
         ? h('span', { class: 'build-meta-item' }, `Only on ${machines.get(build.pinnedMachineID)?.name ?? 'the picked Mac'}`)
         : null);
     replaceChildren(actions, isTerminal(build.status)
-      ? null
+      ? (app ? button('Build Again', { onClick: () => openDeploySheet(app, { again: build }) }) : null)
       : button('Cancel Build', { kind: 'destructive', onClick: cancel }));
   }
 

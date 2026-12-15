@@ -26,8 +26,11 @@ const NUMBER_ERRORS = new Set([
   'app_store_connect_not_configured', 'build_number_source_unavailable', 'build_number_not_integer',
 ]);
 
-/** Opens the Deploy sheet for `app` (an `App`). */
-export function openDeploySheet(app) {
+/**
+ * Opens the Deploy sheet for `app` (an `App`). With `again` (a `Build` of it), the sheet starts from what that build
+ * was started with: its ref, workflow and picked Mac. It builds the ref's commit of now, not the earlier one.
+ */
+export function openDeploySheet(app, { again = null } = {}) {
   const base = `/apps/${seg(app.slug)}`;
   const lifetime = new AbortController();
 
@@ -47,11 +50,11 @@ export function openDeploySheet(app) {
   let branchesLoading = true;
   let branchesHint = null; // why the branches could not be listed; stays the field's hint
   let repository = null; // RepositoryBranches: every branch, the default first
-  let refTyped = false; // the user picked the ref: the workflow's branch no longer replaces it
-  let chosenWorkflow = null; // the workflow the user picked: it stays picked at another branch that has it
+  let refTyped = Boolean(again); // the user picked the ref: the workflow's branch no longer replaces it
+  let chosenWorkflow = again?.workflow ?? null; // the workflow the user picked: it stays picked at another branch that has it
   // The Mac the user picked ('' = Automatic). Kept here, not only in the radios: they are redrawn with Automatic
   // alone while a new branch or workflow is checked, and the pin must survive that, or the build runs unpinned.
-  let chosenMachine = '';
+  let chosenMachine = again?.pinnedMachineID ?? '';
 
   // MARK: Fields
 
@@ -128,7 +131,7 @@ export function openDeploySheet(app) {
     onClick: () => deploy(),
   };
   const handle = sheet({
-    title: `Deploy ${app.name}`,
+    title: again ? `Build ${app.name} Again` : `Deploy ${app.name}`,
     submitOnEnter: true,
     body: h('div', { class: 'form deploy-form' }, refField, workflowField, workflowDetails, preflight, whereField, numberPreview, reason),
     actions: [{ label: 'Cancel', kind: 'cancel' }, deployAction],
@@ -161,9 +164,12 @@ export function openDeploySheet(app) {
     branchesLoading = false;
     repository = branches?.branches?.length ? branches : null;
     if (repository) {
-      renderBranchList(repository.defaultBranch ?? repository.branches[0]);
+      const branch = again && (repository.branches.includes(again.ref) ? again.ref : OTHER_REF);
+      renderBranchList(branch || (repository.defaultBranch ?? repository.branches[0]));
       branchSelect.disabled = false;
     }
+    // A tag, a commit SHA or a branch that is not listed: the text field has it.
+    if (again && typingRef() && !refInput.value) refInput.value = again.ref;
     showRefControls();
     if (currentRef()) loadWorkflows();
     else { renderWorkflows(); update(); }
@@ -270,6 +276,12 @@ export function openDeploySheet(app) {
       workflowHint.textContent = workflows.source === 'hangar'
         ? `Defined in Hangar · builds commit ${commit}`
         : `From .hangar.yml at ${commit}`;
+      if (again && currentRef() === again.ref && workflows.commit !== again.commit) {
+        workflowHint.textContent += ` (build ${again.buildNumber} was ${String(again.commit).slice(0, 7)})`;
+      }
+      // Another workflow is selected instead: say so, it may do something else entirely.
+      const missing = again && chosenWorkflow === again.workflow && names.length > 0 && !names.includes(again.workflow);
+      if (missing) workflowHint.textContent += `. The workflow “${again.workflow}” is not there any more.`;
     } else {
       workflowHint.textContent = refError ? 'Fix the branch or commit to see its workflows.' : '';
     }
