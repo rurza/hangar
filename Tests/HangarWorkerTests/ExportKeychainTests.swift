@@ -178,7 +178,7 @@ import Testing
         let fixture = Fixture()
         let (hung, goOn) = AsyncStream.makeStream(of: Void.self)
         fixture.security.state.withLock { $0.whileChanging = { for await _ in hung {} } }
-        await fixture.clock.ticking {
+        _ = await fixture.clock.ticking {
             await #expect(throws: ExportKeychain.Failure(reason: "security list-keychains did not answer within 30 seconds")) {
                 try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in Issue.record("exported") }
             }
