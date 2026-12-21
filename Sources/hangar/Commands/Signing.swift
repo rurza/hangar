@@ -77,11 +77,19 @@ struct Signing: AsyncParsableCommand {
             discussion: """
                 Import yours once and every Mac in Hangar can export Developer ID apps. A Mac without its own \
                 certificate gets this one for the export, and it is deleted from that Mac right after.
+
+                \(whenUsed)
                 """,
             subcommands: [Show.self, Import.self, Remove.self], defaultSubcommand: Show.self)
 
+        static let whenUsed = """
+            Hangar uses it only with a team App Store Connect key (with an issuer ID). With an individual key, the \
+            Apple account in the Mac's Xcode signs Developer ID apps.
+            """
+
         struct Show: HangarCommand {
-            static let configuration = CommandConfiguration(commandName: "status", abstract: "Show the Developer ID certificate.")
+            static let configuration = CommandConfiguration(
+                commandName: "status", abstract: "Show the Developer ID certificate.", discussion: whenUsed)
             @OptionGroup var global: GlobalOptions
 
             func run(_ cli: CLI) async throws { try await cli.showCertificate(.developerID) }

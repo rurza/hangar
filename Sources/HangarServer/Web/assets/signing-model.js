@@ -23,6 +23,8 @@ const signingKinds = {
     empty: 'VM builds need an Apple Development certificate to sign archives, and wait until Hangar has one. '
       + 'Create it here once, or import one you already have.',
     importCommand: 'hangar signing import --keychain',
+    withoutTeamKey: 'Creating a certificate needs a team App Store Connect key (with an Issuer ID). You can still import '
+      + 'a .p12 you have.',
     exportFrom: 'Export your Apple Development certificate with its private key from Keychain Access as a .p12. '
       + 'Hangar creates nothing at Apple when you import one.',
     removal: (identity) => 'Hangar deletes its stored copy, and VM archives wait until there is another. The certificate '
@@ -49,10 +51,14 @@ const signingKinds = {
     empty: 'Apps you share outside the App Store are signed with a Developer ID certificate. Import yours once and '
       + 'every Mac in Hangar can sign with it.',
     importCommand: 'hangar signing developer-id import --keychain',
+    // Workers ask for it only when they export with a team key.
+    withoutTeamKey: 'Hangar uses this certificate only with a team App Store Connect key (with an Issuer ID). Without '
+      + 'one, the Apple account in each Mac’s Xcode signs Developer ID apps.',
     exportFrom: 'Export your Developer ID Application certificate with its private key from Keychain Access as a .p12.',
     removal: () => 'Hangar deletes its stored copy. Developer ID builds then run only on Macs with their own '
       + 'certificate. This one is not revoked at Apple, and apps you signed with it keep working.',
-    note(status) {
+    note(status, teamKey) {
+      if (!teamKey) return this.withoutTeamKey;
       switch (status.state) {
         case 'expired': return 'Developer ID builds run only on Macs with their own certificate until you import a new '
           + 'one. Remove this one first.';

@@ -23,4 +23,13 @@ import Testing
             """)
         #expect(found == offered)
     }
+
+    /// With an individual key the Mac's Xcode account signs: a card that says every Mac gets this certificate would
+    /// send the owner looking in the wrong place when an export fails.
+    @Test(arguments: [(true, "A Mac without its own Developer ID certificate gets this one"), (false, "the Apple account in each Mac’s Xcode signs")])
+    func theDeveloperIDCardSaysWhenItsCertificateIsNotUsed(teamKey: Bool, says: String) throws {
+        let note = try WorkflowYAMLRoundTripTests.runJXA(
+            json: "\(teamKey)", files: ["signing-model.js"], "signingKinds.developerID.note({ state: 'active' }, input)")
+        #expect(note.contains(says), "\(note)")
+    }
 }

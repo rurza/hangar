@@ -40,8 +40,12 @@ export async function settingsPage(params, context) {
       toast(error.message, 'error');
     }
     if (redraw) changed.render();
-    // Whether a team key is set decides whether VM builds' card can offer Create.
-    if (changed === asc) signing.render();
+    // Whether a team key is set decides whether VM builds' card can offer Create, and whether Hangar's Developer ID
+    // certificate is used.
+    if (changed === asc) {
+      signing.render();
+      developerID.render();
+    }
     renderAbout();
   }
 

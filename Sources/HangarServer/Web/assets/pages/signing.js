@@ -35,7 +35,7 @@ function stateLine(status) {
 
 /**
  * The card of one of the `signingKinds`. `getSettings` gives the `/settings` status, for whether a team key is set:
- * creating a certificate needs one.
+ * creating a certificate needs one, and so does lending the Developer ID one.
  */
 export function signingCard(kind, getSettings, { signal }) {
   const element = card({ class: 'settings-card', role: 'group', 'aria-label': kind.title });
@@ -73,7 +73,7 @@ export function signingCard(kind, getSettings, { signal }) {
       let note = null;
       if (kind.creates && teamKey) actions.push(createButton('Create Hangar’s Signing Certificate', 'primary'));
       actions.push(button('Import .p12', { onClick: () => { importing = true; render(); focusFirst(); } }));
-      if (kind.creates && !teamKey) note = 'Creating a certificate needs a team App Store Connect key (with an Issuer ID). You can still import a .p12 you have.';
+      if (!teamKey) note = kind.withoutTeamKey;
       else if (kind.creates && !status.canCreate) note = status.createBlockedReason;
       show(
         headline('', 'No certificate'),
