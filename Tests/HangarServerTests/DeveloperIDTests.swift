@@ -245,3 +245,97 @@ struct FakeDeveloperIDCA {
         #expect(CertificateChain.intermediates(in: [chain[0]]).isEmpty)
     }
 }
+
+/// Lending the certificate to a Mac for its export: who gets it, and when.
+@Suite(.timeLimit(.minutes(1))) struct DeveloperIDExportTests {
+    typealias Setup = WorkerAPITests.Setup
+    static let t0 = WorkerAPITests.t0
+    static let identity = JobSigningIdentity(p12: Data("fake-p12".utf8), password: "p12-password")
+    static let workflowFile = """
+        version: 1
+        workflows:
+          release:
+            project: Legilo.xcodeproj
+            xcode: "27.2"
+            team: TEAM123456
+            actions:
+              - { scheme: Legilo, platform: macos, export: developer-id }
+              - { scheme: LegiloMobile, platform: ios, export: app-store-connect }
+        """
+
+    static func store(_ server: HangarServerApp, team: String = "TEAM123456", expiresAt: Date = t0.addingTimeInterval(86_400)) throws {
+        try server.developerID.repository.save(
+            identity,
+            info: SigningIdentityInfo(
+                name: "Developer ID Application: Acme Ltd (\(team))", teamID: team, serialNumber: "01", expiresAt: expiresAt,
+                createdAt: t0, origin: .imported))
+    }
+
+    private static func ask(
+        _ client: some TestClientProtocol, _ job: Job, token: String
+    ) async throws -> (status: HTTPResponse.Status, data: Data) {
+        try await client.execute(
+            uri: "/api/v1/worker/jobs/\(job.id.uuidString)/developer-id", method: .post, headers: WorkerAPITests.auth(token)
+        ) { ($0.status, Data($0.body.readableBytesView)) }
+    }
+
+    private static func code(_ answer: (status: HTTPResponse.Status, data: Data)) -> String? {
+        try? JSONCoding.decoder.decode(APIError.self, from: answer.data).code
+    }
+
+    private static func exporting(_ server: HangarServerApp, _ job: Job, _ status: StepStatus = .running) throws {
+        try server.builds.setJobStatus(id: job.id, status: .running, at: t0)
+        try server.builds.upsertStep(jobID: job.id, StepUpdate(name: StepName.export, status: status, at: t0))
+    }
+
+    @Test func onlyTheMacOfTheJobGetsItAndOnlyWhileItExports() async throws {
+        let setup = try await Setup(workflow: "release", workflowFile: Self.workflowFile)
+        let server = setup.fixture.server
+        try Self.store(server)
+        let developerID = try #require(setup.build.jobs.first { $0.action.export == .developerID })
+        let appStore = try #require(setup.build.jobs.first { $0.action.export == .appStoreConnect })
+        let (_, otherToken) = try server.machines.create(name: "other")
+        try await setup.fixture.test { client throws in
+            #expect(Self.code(try await Self.ask(client, developerID, token: setup.token)) == "job_state_conflict", "not started")
+            // The repository's own scripts and its build run before the export.
+            try server.builds.setJobStatus(id: developerID.id, status: .running, at: Self.t0)
+            try server.builds.upsertStep(jobID: developerID.id, StepUpdate(name: StepName.archive, status: .running, at: Self.t0))
+            #expect(Self.code(try await Self.ask(client, developerID, token: setup.token)) == "job_state_conflict", "archiving")
+
+            try Self.exporting(server, developerID)
+            let answer = try await Self.ask(client, developerID, token: setup.token)
+            #expect(answer.status == .ok)
+            #expect(try JSONCoding.decoder.decode(JobSigningIdentity.self, from: answer.data) == Self.identity)
+            #expect(Self.code(try await Self.ask(client, developerID, token: otherToken)) == "job_not_assigned_to_machine")
+
+            try Self.exporting(server, developerID, .succeeded)
+            #expect(Self.code(try await Self.ask(client, developerID, token: setup.token)) == "job_state_conflict", "exported")
+
+            try Self.exporting(server, appStore)
+            #expect(Self.code(try await Self.ask(client, appStore, token: setup.token)) == "not_a_developer_id_archive")
+        }
+    }
+
+    /// The worker shows this message as the reason the build failed, so it says what to do.
+    @Test func withoutAUsableCertificateItSaysWhy() async throws {
+        let setup = try await Setup(workflow: "release", workflowFile: Self.workflowFile)
+        let server = setup.fixture.server
+        let job = try #require(setup.build.jobs.first { $0.action.export == .developerID })
+        try Self.exporting(server, job)
+        try await setup.fixture.test { client throws in
+            func refusal() async throws -> String {
+                let answer = try await Self.ask(client, job, token: setup.token)
+                #expect(answer.status == .conflict)
+                let error = try JSONCoding.decoder.decode(APIError.self, from: answer.data)
+                #expect(error.code == "developer_id_unavailable")
+                return error.message
+            }
+            #expect(try await refusal() == "no Developer ID certificate for team TEAM123456: import one in Settings › Signing")
+            try Self.store(server, team: "OTHER12345")
+            #expect(try await refusal() == "no Developer ID certificate for team TEAM123456: the one in Settings › Signing is for team OTHER12345")
+            // t0 is 15 Jan 2027, 08:00 UTC: expired to the second.
+            try Self.store(server, expiresAt: Self.t0)
+            #expect(try await refusal() == "Hangar's Developer ID certificate expired on 15 Jan 2027: import a new one in Settings › Signing")
+        }
+    }
+}

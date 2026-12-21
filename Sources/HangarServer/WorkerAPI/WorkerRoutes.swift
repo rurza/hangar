@@ -5,8 +5,8 @@ import Hummingbird
 /// The routes worker machines call, under `/api/v1/worker`, each authenticated by the machine's token. A job's VM
 /// calls its job's own routes with a job token instead (`MachineAuth`, `JobTokenPolicy`).
 ///
-/// `GET /jobs/next` is the only response that carries variable values, and only to the machine the job is
-/// assigned to. Nothing here logs request bodies or the environment.
+/// `GET /jobs/next` is the only response that carries variable values, and `POST /jobs/{id}/developer-id` the only one
+/// with the Developer ID certificate, each only to the machine the job is assigned to. Nothing here logs request bodies or the environment.
 extension HangarServerApp {
     static let defaultJobWait = 25
     static let maxJobWait = 60
@@ -171,6 +171,7 @@ extension HangarServerApp {
         }
 
         addProvisioningRoute(to: worker)
+        addDeveloperIDRoute(to: worker)
 
         // Revokes the tokens this machine was given for the job, e.g. once its VM is gone. Idempotent, and allowed
         // after the job ended or moved to another machine (whose own tokens it leaves alone).
@@ -303,7 +304,7 @@ extension HangarServerApp {
     }
 
     /// The `{id}` job, which must be assigned to the authenticated machine, and be the job of a job token's scope.
-    private func workerJob(_ context: HangarRequestContext) throws -> Job {
+    func workerJob(_ context: HangarRequestContext) throws -> Job {
         let machine = try context.requireMachine()
         let job = try job(context)
         if let scope = context.jobScope, scope != job.id {
@@ -317,7 +318,7 @@ extension HangarServerApp {
         return job
     }
 
-    private func running(_ job: Job) throws -> Job {
+    func running(_ job: Job) throws -> Job {
         guard job.status == .running else {
             throw APIError(code: "job_state_conflict", message: "Job \(job.id.uuidString) is \(job.status.rawValue), not running.")
         }

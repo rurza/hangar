@@ -14,7 +14,7 @@ enum APIErrorMapping {
         "app_exists", "machine_exists", "bump_not_higher", "job_not_assigned_to_machine", "job_state_conflict",
         "asc_not_configured", "github_not_configured", "issuer_required", "worker_already_installed",
         "token_exists", "variable_workflows_overlap", "variable_exists", "variable_group_exists",
-        "signing_identity_exists", "signing_busy", "team_key_required", "access_lockout",
+        "signing_identity_exists", "signing_busy", "team_key_required", "access_lockout", "developer_id_unavailable",
     ]
 
     static func map(_ error: any Error) -> (HTTPResponse.Status, APIError) {

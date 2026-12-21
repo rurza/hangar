@@ -118,6 +118,8 @@ import Testing
             // A token cannot mint or revoke tokens, not even for its own job.
             try await Self.expectStatus(client, .post, "jobs/\(id)/token", token: token, .forbidden, code: "job_token_scope")
             try await Self.expectStatus(client, .delete, "jobs/\(id)/token", token: token, .forbidden, code: "job_token_scope")
+            // The Developer ID certificate is for the host, whatever the guest says its job is doing.
+            try await Self.expectStatus(client, .post, "jobs/\(id)/developer-id", token: token, .forbidden, code: "job_token_scope")
             // Another job on the same machine, on every route the token has for its own.
             for route in ["start", "info", "steps", "log", "finish", "artifacts/x.zip", "token"] {
                 try await Self.expectStatus(
