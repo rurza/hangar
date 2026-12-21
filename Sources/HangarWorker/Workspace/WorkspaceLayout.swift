@@ -27,6 +27,8 @@ public struct WorkspaceLayout: Sendable, Equatable {
     public var secrets: String { "\(jobDirectory)/secrets" }
     /// The App Store Connect key's `.p8`, only while a step that uses it runs (`AppStoreConnectKeyFile`).
     public var keyDirectory: String { "\(jobDirectory)/asc-key" }
+    /// Hangar's Developer ID certificate, only while an export signs with it (`ExportKeychain`).
+    public var exportKeychainDirectory: String { "\(jobDirectory)/export-keychain" }
     public var export: String { "\(jobDirectory)/export" }
     public var upload: String { "\(jobDirectory)/upload" }
     public var resultBundle: String { "\(jobDirectory)/result.xcresult" }

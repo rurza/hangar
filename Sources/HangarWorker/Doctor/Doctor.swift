@@ -156,7 +156,7 @@ public struct Doctor: Sendable {
 
     /// Signs a throwaway copy of `/bin/ls` with the first Apple Development identity. A keychain prompt makes
     /// codesign hang, so the attempt is raced against `signTimeout`.
-    private func canSignWithoutPrompt(identities: [SigningIdentity]) async -> Bool {
+    private func canSignWithoutPrompt(identities: [CodeSigningIdentity]) async -> Bool {
         guard let hash = identities.first(where: { $0.name.hasPrefix("Apple Development") })?.hash else { return false }
         let target = NSTemporaryDirectory() + "hangar-doctor-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: target) }
@@ -178,25 +178,15 @@ public struct Doctor: Sendable {
         }
     }
 
-    struct SigningIdentity: Equatable {
-        var hash: String
-        var name: String
-    }
-
-    /// The valid code signing identities, in `security find-identity` order; empty when it fails.
-    private func signingIdentities() async -> [SigningIdentity] {
-        let command = ProcessCommand(
-            executable: "/usr/bin/security", arguments: ["find-identity", "-v", "-p", "codesigning"],
-            environment: Self.environment)
-        guard let outcome = await bounded(command), outcome.exitCode == 0 else { return [] }
-        let text = outcome.output
-        return text.split(separator: "\n").compactMap { line in
-            line.firstMatch(of: /\)\s+([0-9A-Fa-f]{40})\s+"(.+)"/).map { SigningIdentity(hash: String($0.1), name: String($0.2)) }
+    /// The valid code signing identities of this Mac, in `security find-identity` order; empty when it fails.
+    private func signingIdentities() async -> [CodeSigningIdentity] {
+        await CodeSigningIdentity.own { arguments in
+            await bounded(ProcessCommand(executable: "/usr/bin/security", arguments: arguments, environment: Self.environment))
         }
     }
 
     /// The identity names without repeats (two certificates may share a name), first occurrence first.
-    static func uniqueNames(_ identities: [SigningIdentity]) -> [String] {
+    static func uniqueNames(_ identities: [CodeSigningIdentity]) -> [String] {
         var seen = Set<String>()
         return identities.map(\.name).filter { seen.insert($0).inserted }
     }

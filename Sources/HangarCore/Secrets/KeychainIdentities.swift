@@ -106,7 +106,9 @@ extension KeychainIdentitySource {
     public func developmentIdentities(now: Date) throws -> [KeychainIdentity] { try identities(.development, now: now) }
 }
 
-/// The keychains in this user's search list (the login keychain), through the Security framework.
+/// The keychains in this user's search list (the login keychain), through the Security framework. A keychain that holds
+/// Hangar's Developer ID certificate for an export (`ExportKeychainName`) is on that list too, and left out: the
+/// certificate is not this Mac's, and is gone when the export ends.
 public struct LoginKeychainIdentities: KeychainIdentitySource {
     public init() {}
 
@@ -147,9 +149,11 @@ public struct LoginKeychainIdentities: KeychainIdentitySource {
     }
 
     private static func allIdentities() throws -> [SecIdentity] {
-        let query: [CFString: Any] = [
+        var query: [CFString: Any] = [
             kSecClass: kSecClassIdentity, kSecMatchLimit: kSecMatchLimitAll, kSecReturnRef: true,
         ]
+        let files: any KeychainFiles = LegacyKeychainFiles()
+        if let own = files.withoutExports() { query[kSecMatchSearchList] = own }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return [] }
@@ -173,6 +177,28 @@ public struct LoginKeychainIdentities: KeychainIdentitySource {
         return KeychainIdentity(
             sha1: sha1, name: name, teamID: teamID,
             expiresAt: Date(timeIntervalSinceReferenceDate: notAfter.doubleValue))
+    }
+}
+
+/// The keychain files on the search list. Apple deprecated these calls and has no others; behind a protocol they do
+/// not warn at every build.
+private protocol KeychainFiles {
+    /// The search list without the keychains of exports; nil when it has none, so the usual search does.
+    func withoutExports() -> [SecKeychain]?
+}
+
+private struct LegacyKeychainFiles: KeychainFiles {
+    @available(macOS, deprecated: 10.10)
+    func withoutExports() -> [SecKeychain]? {
+        var list: CFArray?
+        guard SecKeychainCopySearchList(&list) == errSecSuccess, let keychains = list as? [SecKeychain] else { return nil }
+        let own = keychains.filter { keychain in
+            var length = UInt32(PATH_MAX)
+            var path = [CChar](repeating: 0, count: Int(length))
+            guard SecKeychainGetPath(keychain, &length, &path) == errSecSuccess else { return true }
+            return !ExportKeychainName.matches(path: String(decoding: path.prefix(Int(length)).map(UInt8.init(bitPattern:)), as: UTF8.self))
+        }
+        return own.count < keychains.count ? own : nil
     }
 }
 

@@ -40,12 +40,16 @@ struct HangarWorkerCommand: AsyncParsableCommand {
             var vmDoctor: VMDoctor?
             var slotPool: VMSlotPool?
             let jobRunner: any JobRunning
+            if let settings = configuration.vm, VMDataVolume.holds(settings.storage), !(await VMDataVolume.waitForStorage()) {
+                logger.error("the encrypted \(VMDataVolume.name) volume is still locked; run `sudo hangar-worker vm setup`, which unlocks it and restarts the worker")
+            }
+            // Before the leftover job directories go, which hold these keychains: a VM job's is exported under its clone.
+            let jobsDirectories = [work + "/jobs", configuration.dataDirectory + "/jobs"]
+                + (configuration.vm.map { [VMStorage(root: $0.storage).jobs] } ?? [])
+            for line in await ExportKeychain.sweep(jobsDirectories: jobsDirectories, runner: runner) { logger.info("\(line)") }
             if let settings = configuration.vm {
                 // VM builds: every job in a fresh VM, as many at once as there are slots.
                 let host = VMHost(settings: settings, runner: runner)
-                if VMDataVolume.holds(settings.storage), !(await VMDataVolume.waitForStorage()) {
-                    logger.error("the encrypted \(VMDataVolume.name) volume is still locked; run `sudo hangar-worker vm setup`, which unlocks it and restarts the worker")
-                }
                 for line in VMMaintenance.sweep(storage: host.storage) { logger.info("\(line)") }
                 do { try await GuestKeys.ensure(storage: host.storage, runner: runner) } catch {
                     logger.error("could not create the key for VM guests: \(error)")

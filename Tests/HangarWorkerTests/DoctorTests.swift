@@ -235,7 +235,18 @@ import Testing
             ])
         let report = await Self.doctor(runner).report(runningJobIDs: [])
         #expect(report.signingIdentities == ["Apple Development: Adam (TEAM123456)", "Developer ID Application: Someone (X)"])
-        #expect(runner.commands.filter { $0.executable.hasSuffix("security") }.count == 1)
+        #expect(runner.commands.filter(Self.isFindIdentity).count == 1)
+    }
+
+    /// A heartbeat during an export that borrows Hangar's Developer ID certificate: it is not this Mac's.
+    @Test func aCertificateBorrowedForAnExportIsNotReported() async {
+        let runner = FakeSecurity()
+        let login = runner.searchList[0]
+        runner.state.withLock {
+            $0.searchList.append("/w/jobs/J/export-keychain/hangar-export-J.keychain-db")
+            $0.identities = [login: "Apple Development: Adam (TEAM123456)", $0.searchList.last!: FakeSecurity.lentName]
+        }
+        #expect(await Self.doctor(runner).report(runningJobIDs: []).signingIdentities == ["Apple Development: Adam (TEAM123456)"])
     }
 
     @Test func xcodeAccountSignedInWhenXcodeListsAnAppleID() async {
