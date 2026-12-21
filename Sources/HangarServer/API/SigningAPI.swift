@@ -30,31 +30,39 @@ extension HangarServerApp {
         api.delete("signing/developer-id") { _, _ in
             try Response.json(try await developerID.remove())
         }
-        // The server Mac's own keychain: only from that Mac, since the export prompt appears there.
-        api.get("signing/keychain") { _, context in
+        // The server Mac's own keychain: only from that Mac, since the export prompt appears there. Development
+        // identities, or with `?kind=developer-id` the Developer ID ones.
+        api.get("signing/keychain") { request, context in
             try requireLocal(context)
-            return try Response.json(try await keychainIdentities())
+            let name = request.query.get("kind") ?? SigningIdentityKind.development.rawValue
+            guard let kind = SigningIdentityKind(rawValue: name) else {
+                throw APIError(code: "invalid_request", message: "'kind' is 'development' or 'developer-id'.")
+            }
+            return try Response.json(try await keychainIdentities(kind))
         }
         // From the server Mac (the page must be open there), or with `machineID` from that machine's keychain: then
         // its worker exports it after its next heartbeat and `202` answers with the import to follow.
         api.post("signing/keychain/import") { request, context in
             let input = try await request.decode(as: ImportKeychainIdentityRequest.self, context: context)
             if input.machineID == nil { try requireLocal(context) }
+            let kind = input.kind ?? .development
             // Refused before macOS asks about the key, not after.
-            try signing.requireNoneStored()
+            try identityService(kind).requireNoneStored()
             if let machineID = input.machineID {
                 guard let machine = try machines.find(nameOrID: machineID.uuidString) else {
                     throw APIError(code: "machine_not_found", message: "No machine \(machineID.uuidString).")
                 }
-                guard machine.report?.developmentIdentities?.contains(where: { $0.sha1 == input.sha1.uppercased() }) == true else {
+                guard machine.report?.identities(kind)?.contains(where: { $0.sha1 == input.sha1.uppercased() }) == true else {
                     throw APIError(code: "not_found", message: "\(machine.name) does not report that certificate in its keychain.")
                 }
                 return try Response.json(
-                    keychainImports.create(machine: machine, sha1: input.sha1.uppercased(), now: now()), status: .accepted)
+                    try keychainImports.create(machine: machine, sha1: input.sha1.uppercased(), kind: kind, now: now()),
+                    status: .accepted)
             }
             let password = randomP12Password()
             let p12 = try await exportFromKeychain(sha1: input.sha1, password: password)
-            return try Response.json(try await signing.importIdentity(p12: p12, password: password), status: .created)
+            return try Response.json(
+                try await identityService(kind).importIdentity(p12: p12, password: password), status: .created)
         }
         api.get("signing/keychain/imports/:id") { _, context in
             guard let id = UUID(uuidString: try context.parameters.require("id")), let found = keychainImports.find(id, now: now())
@@ -71,12 +79,19 @@ extension HangarServerApp {
 extension HangarServerApp {
     var keychainSource: any KeychainIdentitySource { setup.keychain ?? LoginKeychainIdentities() }
 
+    func identityService(_ kind: SigningIdentityKind) -> SigningIdentityService {
+        switch kind {
+        case .development: signing
+        case .developerID: developerID
+        }
+    }
+
     /// Off the cooperative pool: the Security framework may wait on the keychain.
-    func keychainIdentities() async throws -> [KeychainIdentity] {
+    func keychainIdentities(_ kind: SigningIdentityKind) async throws -> [KeychainIdentity] {
         let source = keychainSource
         let date = self.now()
         return try await offCooperativePool {
-            do { return try source.developmentIdentities(now: date) } catch let error as KeychainIdentityError {
+            do { return try source.identities(kind, now: date) } catch let error as KeychainIdentityError {
                 throw APIError(code: "keychain_unavailable", message: error.description)
             }
         }

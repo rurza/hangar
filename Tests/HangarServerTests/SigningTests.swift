@@ -259,7 +259,7 @@ private func makeP12(commonName: String = "Apple Development: Jane Doe (ABCDE123
         try server.machines.updateReport(id: laptop.id, report: MachineReport(
             macOSVersion: "27.2", xcodes: [], chip: "", performanceCores: 1, memoryGB: 1, freeDiskGB: 1, onACPower: true,
             tools: [:], canSignWithoutPrompt: false, runningJobIDs: [], developmentIdentities: [identity]), seenAt: Date())
-        let request = server.keychainImports.create(
+        let request = try server.keychainImports.create(
             machine: try #require(try server.machines.find(nameOrID: "laptop")), sha1: "AB12CD34", now: Date())
         _ = server.keychainImports.handOut(to: laptop.id, now: Date())
         try await setup.fixture.test { client throws in
@@ -280,8 +280,8 @@ private func makeP12(commonName: String = "Apple Development: Jane Doe (ABCDE123
         let imports = KeychainImports(timeout: 60)
         let machine = Machine(id: UUID(), name: "laptop", createdAt: Date())
         let start = Date()
-        let waiting = imports.create(machine: machine, sha1: "AB", now: start)
-        #expect(imports.create(machine: machine, sha1: "CD", now: start).id == waiting.id, "one open request per Mac")
+        let waiting = try imports.create(machine: machine, sha1: "AB", now: start)
+        #expect(try imports.create(machine: machine, sha1: "CD", now: start).id == waiting.id, "one open request per Mac")
         let expired = try #require(imports.find(waiting.id, now: start.addingTimeInterval(61)))
         #expect(expired.state == .failed)
         #expect(expired.message?.contains("did not pick up") == true)

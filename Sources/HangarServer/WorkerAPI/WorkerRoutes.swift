@@ -52,7 +52,7 @@ extension HangarServerApp {
             try context.requireMachineToken()
             let machine = try context.requireMachine()
             guard let id = UUID(uuidString: try context.parameters.require("id")),
-                keychainImports.claimable(id, by: machine.id, now: now()) != nil
+                let asked = keychainImports.claimable(id, by: machine.id, now: now())
             else { throw APIError(code: "not_found", message: "No keychain export is waiting for this machine.") }
             let upload = try await request.decode(as: KeychainExportUpload.self, context: context)
             guard let p12 = upload.p12, let password = upload.password else {
@@ -60,7 +60,7 @@ extension HangarServerApp {
                 return Response(status: .noContent)
             }
             do {
-                let status = try await signing.importIdentity(p12: p12, password: password)
+                let status = try await identityService(asked.kind ?? .development).importIdentity(p12: p12, password: password)
                 keychainImports.finish(id, state: .succeeded, status: status)
             } catch let error as APIError {
                 keychainImports.finish(id, state: .failed, message: error.message)

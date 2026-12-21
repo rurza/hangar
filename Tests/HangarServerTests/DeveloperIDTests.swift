@@ -163,6 +163,77 @@ struct FakeDeveloperIDCA {
         }
     }
 
+    private static func keychainImport(
+        _ client: some TestClientProtocol, _ request: ImportKeychainIdentityRequest
+    ) async throws -> (HTTPResponse.Status, Data) {
+        try await client.execute(
+            uri: "/api/v1/signing/keychain/import", method: .post, headers: jsonHeaders, body: try body(request)
+        ) { response in (response.status, Data(response.body.readableBytesView)) }
+    }
+
+    private static func identity(_ sha1: String, _ name: String = FakeDeveloperIDCA.name) -> KeychainIdentity {
+        KeychainIdentity(sha1: sha1, name: name, teamID: "TEAM123456", expiresAt: Date().addingTimeInterval(86_400 * 300))
+    }
+
+    @Test func importsFromTheServerMacsKeychain() async throws {
+        let keychain = FakeKeychain()
+        keychain.add(Self.identity("DE11", "Apple Development: Jane Doe (ABCDE12345)"), p12: Data(), password: "")
+        keychain.add(Self.identity("D1D1"), p12: try await FakeDeveloperIDCA().p12(password: "k"), password: "k")
+        let setup = try await Setup(keychain: keychain)
+        try await setup.fixture.test { client throws in
+            func listed(_ query: String) async throws -> [String] {
+                try await client.execute(uri: "/api/v1/signing/keychain\(query)", method: .get) {
+                    try decode([KeychainIdentity].self, $0).map(\.sha1)
+                }
+            }
+            #expect(try await listed("") == ["DE11"])
+            #expect(try await listed("?kind=developer-id") == ["D1D1"])
+            try await client.execute(uri: "/api/v1/signing/keychain?kind=installer", method: .get) { #expect($0.status == .badRequest) }
+
+            #expect(try await Self.keychainImport(client, ImportKeychainIdentityRequest(sha1: "D1D1", kind: .developerID)).0 == .created)
+            #expect(try await Self.status(client).identity?.name == FakeDeveloperIDCA.name)
+            #expect(try await Self.status(client, "signing").state == .none)
+        }
+    }
+
+    /// The worker's answer names only the request, so the request has to remember which certificate it was for.
+    @Test func anotherMacsAnswerBecomesTheCertificateThatWasAskedFor() async throws {
+        let setup = try await Setup(local: false)
+        let server = setup.fixture.server
+        let (laptop, token) = try server.createMachine(name: "laptop", maxConcurrentJobs: 1)
+        let p12 = try await FakeDeveloperIDCA().p12(password: "one-time")
+        var report = WorkerAPITests.report()
+        report.developmentIdentities = [Self.identity("DE11", "Apple Development: Jane Doe (ABCDE12345)")]
+        report.developerIDIdentities = [Self.identity("D1D1")]
+        let auth: HTTPFields = [.authorization: "Bearer \(token)", .contentType: "application/json"]
+        try await setup.fixture.test { [report] client throws in
+            func heartbeat() async throws -> KeychainExportRequest? {
+                try await client.execute(
+                    uri: "/api/v1/worker/heartbeat", method: .post, headers: auth, body: try body(HeartbeatRequest(report: report))
+                ) { try decode(HeartbeatResponse.self, $0).keychainExport }
+            }
+            func ask(_ sha1: String, _ kind: SigningIdentityKind?) async throws -> (HTTPResponse.Status, Data) {
+                try await Self.keychainImport(client, ImportKeychainIdentityRequest(sha1: sha1, machineID: laptop.id, kind: kind))
+            }
+            _ = try await heartbeat()
+            // In that Mac's keychain, but not as a Developer ID certificate.
+            #expect(try await ask("DE11", .developerID).0 == .notFound)
+            let (status, data) = try await ask("D1D1", .developerID)
+            #expect(status == .accepted)
+            let started = try JSONCoding.decoder.decode(KeychainImport.self, from: data)
+            // Its worker exports one at a time: the other certificate has to wait, not to follow this one.
+            #expect(try await ask("DE11", nil).0 == .conflict)
+
+            #expect(try await heartbeat() == KeychainExportRequest(id: started.id, sha1: "D1D1"))
+            try await client.execute(
+                uri: "/api/v1/worker/keychain-exports/\(started.id.uuidString)", method: .post, headers: auth,
+                body: try body(KeychainExportUpload(p12: p12, password: "one-time"))
+            ) { #expect($0.status == .noContent) }
+            #expect(try await Self.status(client).identity?.name == FakeDeveloperIDCA.name)
+            #expect(try await Self.status(client, "signing").state == .none)
+        }
+    }
+
     /// The chain macOS builds runs from the certificate to the root; every Mac has the root already.
     @Test func onlyTheCertificatesBetweenTheLeafAndTheRootTravel() async throws {
         let ca = try await FakeDeveloperIDCA()

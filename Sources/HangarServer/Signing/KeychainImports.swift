@@ -17,15 +17,23 @@ final class KeychainImports: Sendable {
 
     init(timeout: TimeInterval = 300) { self.timeout = timeout }
 
-    /// A new request for `machine`, unless one is still open there (then that one).
-    func create(machine: Machine, sha1: String, now: Date) -> KeychainImport {
-        entries.withLock { entries in
+    /// A new request for `machine`, unless one is still open there: then that one, or 409 when it is for the other
+    /// certificate, since a worker exports one at a time and following it would report the wrong one.
+    func create(
+        machine: Machine, sha1: String, kind: SigningIdentityKind = .development, now: Date
+    ) throws -> KeychainImport {
+        try entries.withLock { entries in
             expire(&entries, now: now)
             if let open = entries.values.first(where: { $0.record.machineID == machine.id && Self.isOpen($0.record) }) {
+                guard open.record.kind == kind else {
+                    throw APIError(
+                        code: "signing_busy",
+                        message: "\(machine.name) is still exporting another certificate. Answer macOS’s question there, then try again.")
+                }
                 return open.record
             }
             let record = KeychainImport(
-                id: UUID(), machineID: machine.id, machineName: machine.name, sha1: sha1, state: .waiting)
+                id: UUID(), machineID: machine.id, machineName: machine.name, sha1: sha1, state: .waiting, kind: kind)
             entries[record.id] = Entry(record: record, createdAt: now)
             // Keep the last few finished ones for the page to read; drop the rest.
             let finished = entries.values.filter { !Self.isOpen($0.record) }.sorted { $0.createdAt > $1.createdAt }
