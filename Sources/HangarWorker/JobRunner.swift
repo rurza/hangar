@@ -18,7 +18,8 @@ import Synchronization
 /// sees it in its environment. Build phases and package plugins run as this user during those steps and can read it:
 /// on a host Mac that exposure remains (VM builds keep the key out of the guest altogether). In a VM, the job's
 /// `JobKeychain` is unlocked first, and codesign may use any key the archive, export or test step created, whether
-/// that step succeeded or not; a local build signs with the owner's login keychain.
+/// that step succeeded or not; a local build signs with the owner's login keychain, and a Developer ID export on a
+/// Mac without such a certificate with Hangar's, for the length of the export (`ExportKeychain`).
 /// When that fails, `checkout` reports `failed` and the failure reason is the preparation error alone.
 ///
 /// Secrets never leave the machine unmasked: every line goes through `JobLog`, which masks each secret value and the
@@ -498,7 +499,8 @@ public struct JobRunner: Sendable {
         return (notarization.merging(outputs) { _, new in new }, nil)
     }
 
-    /// The `export` step: `xcodebuild -exportArchive` with the team key, if any.
+    /// The `export` step: `xcodebuild -exportArchive` with the team key, if any, and for a Developer ID archive a
+    /// certificate (`withDeveloperID`).
     func export(
         _ assignment: JobAssignment, prepared: Prepared, layout: WorkspaceLayout, log: JobLog, pipeline: inout JobPipeline
     ) async -> ExportResult? {
@@ -507,12 +509,14 @@ public struct JobRunner: Sendable {
         guard let export = assignment.job.action.export else { preconditionFailure("the parser requires an archive's export") }
         return await pipeline.step(StepName.export, .xcodebuild) { [self] in
             try await allowingCodesign(log: log.lines(StepName.export)) {
-                try await prepared.keyFile.with(prepared.teamKey) { key in
-                    try await ExportStep(runner: runner).run(
-                        archivePath: archivePath, method: export, destination: "export", exportPath: layout.export,
-                        jobDirectory: layout.jobDirectory, teamID: workflow.teamID, developerDir: prepared.developerDir,
-                        key: key, environment: prepared.xcodebuildEnvironment,
-                        log: log.lines(StepName.export))
+                try await withDeveloperID(assignment, prepared: prepared, layout: layout, log: log.lines(StepName.export)) {
+                    try await prepared.keyFile.with(prepared.teamKey) { key in
+                        try await ExportStep(runner: runner).run(
+                            archivePath: archivePath, method: export, destination: "export", exportPath: layout.export,
+                            jobDirectory: layout.jobDirectory, teamID: workflow.teamID, developerDir: prepared.developerDir,
+                            key: key, environment: prepared.xcodebuildEnvironment,
+                            log: log.lines(StepName.export))
+                    }
                 }
             }
         }

@@ -257,7 +257,7 @@ public struct VMJobRunner: JobRunning {
     }
 
     /// Runs a handed-off archive's export, post-actions, artifact upload and cleanup on this Mac, in the job's own
-    /// directory (deleted with it), with the machine's connection. The export signs with the owner's login keychain.
+    /// directory (deleted with it), with the machine's connection. The export signs as a local build's does.
     func hostRunner(_ job: VMJobDirectory) -> JobRunner {
         JobRunner(
             connection: connection, runner: host.runner, locator: hostLocator ?? XcodeLocator(runner: host.runner),

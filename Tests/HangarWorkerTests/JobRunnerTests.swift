@@ -1068,6 +1068,19 @@ extension JobRunnerTests {
         #expect(fixture.credentials.get().isEmpty)
     }
 
+    /// The Developer ID certificate is for the host's export: nothing in a VM may ask for it.
+    @Test func aGuestNeverAsksForTheDeveloperIDCertificate() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        let action = WorkflowAction(scheme: "Demo", platform: .macOS, export: .developerID)
+        fixture.assignment.job.action = action
+        fixture.assignment.workflow.actions = [action]
+        let (outcome, _) = await fixture.runGuest(.success(JobProvisioning()))
+        guard case .handOff = outcome else { Issue.record("expected a hand-off, got \(outcome)"); return }
+        #expect(fixture.connection.developerIDRequests == 0)
+        #expect(!fixture.runner.commands.contains { $0.arguments.contains("-exportArchive") })
+    }
+
     @Test func aGuestArchiveWithAMissingProfileSignsWithTheDevelopmentKeyOnly() async throws {
         let fixture = try Fixture()
         defer { fixture.removeAll() }

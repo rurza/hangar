@@ -52,6 +52,8 @@ public struct ExportResult: Sendable, Equatable {
 }
 
 /// Runs `xcodebuild -exportArchive`. `key` is nil without a team key; xcodebuild then signs with the Xcode account.
+/// It finds the certificate itself: Apple's cloud-managed one for the App Store, for Developer ID one in the user's
+/// keychains (`JobRunner.withDeveloperID` sees to it that there is one).
 public struct ExportStep: Sendable {
     private let runner: any ProcessRunner
 
