@@ -8,7 +8,7 @@ import Synchronization
 /// uploads named in `failUploads` always throw; one named in `unreachableUploads` cannot reach the server that many
 /// times first; `finishErrors` are thrown, in order, by the first `finish` calls.
 /// `refuseLog` may answer a log batch with an error (an HTTP 413, say) instead of taking it. `startError` is thrown by
-/// `start`.
+/// `start`. `developerIDAnswers` are given in order, then `.unsupported`, as an older server says.
 final class FakeServerConnection: ServerConnection {
     enum Event: Equatable {
         case start
@@ -28,6 +28,8 @@ final class FakeServerConnection: ServerConnection {
         var finishAttempts = 0
         var updates: [StepUpdate] = []
         var unreachableUploads: [String: Int] = [:]
+        var developerIDAnswers: [Result<DeveloperIDAnswer, any Error>] = []
+        var developerIDRequests = 0
     }
 
     private let state: Mutex<State>
@@ -126,6 +128,19 @@ final class FakeServerConnection: ServerConnection {
                 throw URLError(.cannotConnectToHost, userInfo: [NSLocalizedDescriptionKey: "Could not connect to the server."])
             }
             $0.events.append(.upload(name: name, path: fileURL.path))
+        }
+    }
+
+    func setDeveloperIDAnswers(_ answers: Result<DeveloperIDAnswer, any Error>...) {
+        state.withLock { $0.developerIDAnswers = answers }
+    }
+
+    var developerIDRequests: Int { state.withLock { $0.developerIDRequests } }
+
+    func developerID(jobID: UUID) async throws -> DeveloperIDAnswer {
+        try state.withLock {
+            $0.developerIDRequests += 1
+            return try $0.developerIDAnswers.isEmpty ? .unsupported : $0.developerIDAnswers.removeFirst().get()
         }
     }
 

@@ -138,6 +138,7 @@ private final class ScriptedConnection: ServerConnection {
     func log(jobID: UUID, _ batch: LogBatch) async throws {}
     func uploadArtifact(jobID: UUID, name: String, fileURL: URL) async throws {}
     func finish(jobID: UUID, _ result: JobResult) async throws {}
+    func developerID(jobID: UUID) async throws -> DeveloperIDAnswer { .unsupported }
 }
 
 /// Runs jobs by blocking until the test releases them; sees the cancel flag the loop hands it.

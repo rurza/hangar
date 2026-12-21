@@ -13,6 +13,9 @@ public protocol ServerConnection: Sendable {
     func log(jobID: UUID, _ batch: LogBatch) async throws
     func uploadArtifact(jobID: UUID, name: String, fileURL: URL) async throws
     func finish(jobID: UUID, _ result: JobResult) async throws
+    /// Asks for the owner's Developer ID certificate, for the export this Mac is running (`POST
+    /// jobs/{id}/developer-id`). Refused to a VM's job token.
+    func developerID(jobID: UUID) async throws -> DeveloperIDAnswer
     /// Answers a `keychainExport` the server handed out (`POST keychain-exports/{id}`).
     func keychainExport(id: UUID, _ upload: KeychainExportUpload) async throws
 }
@@ -20,6 +23,15 @@ public protocol ServerConnection: Sendable {
 extension ServerConnection {
     /// A connection that cannot answer one (a test double) drops it; the server fails the request after its timeout.
     public func keychainExport(id: UUID, _ upload: KeychainExportUpload) async throws {}
+}
+
+/// What the server says to a Mac that asks for the Developer ID certificate.
+public enum DeveloperIDAnswer: Equatable, Sendable {
+    case identity(JobSigningIdentity)
+    /// It has none that can sign this app: why, in its own words, for the build's log.
+    case unavailable(String)
+    /// It is older than the question.
+    case unsupported
 }
 
 /// One-job tokens (`POST`/`DELETE jobs/{id}/token`), which a job's VM uses instead of the machine token. Only the
@@ -117,6 +129,27 @@ public struct HTTPServerConnection: ServerConnection, JobTokenIssuing {
 
     public func finish(jobID: UUID, _ result: JobResult) async throws {
         _ = try await send("POST", "jobs/\(jobID.uuidString)/finish", body: result)
+    }
+
+    public func developerID(jobID: UUID) async throws -> DeveloperIDAnswer {
+        let path = "jobs/\(jobID.uuidString)/developer-id"
+        let request = request("POST", path)
+        let (data, response) = try await Self.retryingLostConnection { try await session.data(for: request) }
+        guard let http = response as? HTTPURLResponse else { throw ServerConnectionError.notHTTP(path: path) }
+        return try Self.developerIDAnswer(status: http.statusCode, body: data, path: path)
+    }
+
+    /// Several refusals share a status, so the error's code tells them apart: a 409 is also a job that is not
+    /// exporting, and a 404 a job the server no longer has.
+    static func developerIDAnswer(status: Int, body: Data, path: String) throws -> DeveloperIDAnswer {
+        let refusal = try? JSONCoding.decoder.decode(APIError.self, from: body)
+        switch (status, refusal?.code) {
+        case (200..<300, _): return .identity(try JSONCoding.decoder.decode(JobSigningIdentity.self, from: body))
+        case (409, "developer_id_unavailable"): return .unavailable(refusal?.message ?? "no Developer ID certificate")
+        // No such route.
+        case (404, "not_found"), (404, nil): return .unsupported
+        default: throw ServerConnectionError.status(status, method: "POST", path: path)
+        }
     }
 
     public func issueJobToken(jobID: UUID) async throws -> String {

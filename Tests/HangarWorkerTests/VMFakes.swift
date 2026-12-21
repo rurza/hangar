@@ -198,6 +198,7 @@ final class FakeTokenConnection: ServerConnection, JobTokenIssuing {
         try await base.uploadArtifact(jobID: jobID, name: name, fileURL: fileURL)
     }
     func finish(jobID: UUID, _ result: JobResult) async throws { try await base.finish(jobID: jobID, result) }
+    func developerID(jobID: UUID) async throws -> DeveloperIDAnswer { try await base.developerID(jobID: jobID) }
 }
 
 /// A VM storage directory in the temporary directory (APFS, so clones work) with one image in it, and a DHCP leases
