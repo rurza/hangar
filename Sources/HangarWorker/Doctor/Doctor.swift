@@ -47,7 +47,7 @@ public struct Doctor: Sendable {
         self.signTimeout = signTimeout
     }
 
-    /// With VM builds on, the host's keychain signs nothing (each VM gets the server's identity): it is not probed,
+    /// With VM builds on, the host's keychain signs no archive (each VM gets the server's identity): it is not probed,
     /// and the report lists no identities. A local build signs with the owner's login keychain, which is probed.
     public func report(runningJobIDs: [UUID]) async -> MachineReport {
         let identities = vm == nil ? await signingIdentities() : []

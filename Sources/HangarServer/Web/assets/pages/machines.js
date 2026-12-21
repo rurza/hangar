@@ -304,6 +304,7 @@ function reportView(machine, jobInfo, signing) {
   const xcodes = [...(report.xcodes ?? [])].sort((a, b) => b.version.localeCompare(a.version, 'en', { numeric: true }));
   const tools = Object.entries(report.tools ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const identities = Array.isArray(report.signingIdentities) ? report.signingIdentities : [];
+  const developerIDs = [...new Set((report.developerIDIdentities ?? []).map((identity) => identity.name))];
   // What the worker's own files take, clone-aware; the pieces are a tooltip.
   const usage = diskUsageText(report.diskUsage);
 
@@ -338,8 +339,11 @@ function reportView(machine, jobInfo, signing) {
       xcodes.map((xcode) => `${xcode.version} (${xcode.build})`), 'No Xcode found'),
     // The name only; where it lives is a tooltip. A VM job installs its own tools.
     report.vm ? null : chipGroup('Tools', tools.map(([name, detail]) => ({ text: name, title: detail || null })), 'None reported'),
-    // A VM Mac signs in its VMs with Hangar's certificate (Settings › Signing), not with its own keychain.
-    report.vm ? null : chipGroup('Signing identities', identities, 'None in the keychain yet'),
+    // A VM Mac signs in its VMs with Hangar's certificate (Settings › Signing), not with its own keychain. Only
+    // Developer ID exports run on the Mac itself and use a certificate of its own when it has one.
+    report.vm
+      ? developerIDs.length ? chipGroup('Developer ID on This Mac (for Exports)', developerIDs) : null
+      : chipGroup('Signing identities', identities, 'None in the keychain yet'),
     report.vm ? null : report.canSignWithoutPrompt
       ? h('p', { class: 'signing signing-ok' },
         checkBadge('signing-icon'),
