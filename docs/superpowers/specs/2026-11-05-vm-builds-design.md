@@ -455,7 +455,8 @@ Decided 2026-11-06, built on branch `managed-identity`:
    server has no usable identity (none, or expired) and the worker has no override; the queue note and the
    deploy check point at Settings › Signing. Host workers are unchanged: they sign with their own keychain.
 10. **Distribution signing is untouched.** Exports stay cloud-managed (`-allowProvisioningUpdates` with the
-    App Store Connect key).
+    App Store Connect key). *(App Store exports only. Since 2026-12-21 a Developer ID export on a Mac without its
+    own certificate signs with one the server lends it: 2026-12-21-developer-id-signing-design.md.)*
 
 ### Caching
 

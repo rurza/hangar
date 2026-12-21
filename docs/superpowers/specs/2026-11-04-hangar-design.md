@@ -192,13 +192,16 @@ For each action:
   The worker's health check reports "can sign without a prompt".
 - It is not confirmed that an API key, rather than a person signed in to
   Xcode, can use the cloud-managed **Developer ID** certificate. The first
-  milestone tests this as a spike.
+  milestone tests this as a spike. *(2026-12-21: it cannot; see
+  docs/spikes/2026-11-developer-id-cloud-signing.md.)*
 - **Fallback, the native equivalent of fastlane `match`.** The Developer ID
   `.p12` and its password are stored as Hangar secrets. For each job the worker
   imports them into a **temporary keychain** that exists only for that job and
   is deleted afterwards. Any worker can then sign Developer ID builds, and
   nothing stays on disk. Users who already use `match` can call it from
   `ci_post_clone.sh` instead. Hangar does not depend on fastlane or Ruby.
+  *(Built 2026-12-21, with the certificate handed out per export rather than
+  per job: 2026-12-21-developer-id-signing-design.md.)*
 - Notarization uses `notarytool` with the same API key.
 
 ### Environment variables and secrets (like Xcode Cloud)
@@ -403,7 +406,7 @@ All of these are thin clients over the `hangar` CLI:
    environment variables configured in Hangar**, as in Xcode Cloud.
 4. The App Store Connect API key is a **team key with the Admin role**.
    Whether it can use the cloud-managed Developer ID certificate is still
-   checked as an early spike.
+   checked as an early spike. *(It cannot; see* Signing*.)*
 
 ## Phases (agreed with the author)
 

@@ -48,19 +48,19 @@ Open Xcode once as `hangar`, signed in with the Apple ID, and let Xcode create o
 
 ## Results
 
-Status: pending — to be filled by the author.
+Closed 2026-12-21: **Outcome B**. The answer came from a real build, not from the spike script: Herald's build 36, a Developer ID archive exported by Hangar's worker on a Mac without a Developer ID certificate. Its export had the same flags as Run A's.
 
-| Field | Run A | Run B |
+| Field | Run A (Herald build 36) | Run B |
 | --- | --- | --- |
-| Date | pending — to be filled by the author | pending — to be filled by the author |
-| macOS build | pending — to be filled by the author | pending — to be filled by the author |
-| Xcode build | pending — to be filled by the author | pending — to be filled by the author |
-| Exact command | pending — to be filled by the author | pending — to be filled by the author |
-| RESULT (PASS/FAIL) | pending — to be filled by the author | pending — to be filled by the author |
-| First error line (on FAIL) | pending — to be filled by the author | pending — to be filled by the author |
-| Keychain identities present (`security find-identity -v -p codesigning`) | pending — to be filled by the author | pending — to be filled by the author |
+| Date | 2026-12-21 | not run |
+| macOS | 27.3 | |
+| Xcode | 27.3 (27C47) | |
+| Command | the worker's `export` step: `xcodebuild -exportArchive -allowProvisioningUpdates` with the `-authenticationKey*` flags of a team key | |
+| RESULT (PASS/FAIL) | FAIL | |
+| Error | `exportArchive Cloud signing permission error …` "You haven't been given access to cloud-managed distribution certificates", and `No signing certificate "Developer ID Application" found` | |
+| Developer ID identity in the keychain | none | |
 
-Conclusion (Outcome A or B): pending — to be filled by the author.
+Conclusion: a team App Store Connect API key cannot export a Developer ID app while no Developer ID certificate is in a keychain. Outcome B as written needs both runs to fail; Run B was not run, since it needs a person signed in to Xcode on each build Mac, which the key is there to avoid. The fallback is designed in [One Developer ID certificate for every Mac](../superpowers/specs/2026-12-21-developer-id-signing-design.md) and built.
 
 ## Outcomes
 
