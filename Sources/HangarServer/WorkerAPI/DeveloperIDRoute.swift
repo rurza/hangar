@@ -5,8 +5,13 @@ import Hummingbird
 extension HangarServerApp {
     /// `POST /api/v1/worker/jobs/{id}/developer-id`: the owner's Developer ID identity, lent to a Mac without its own
     /// for the export it is running. The only response that carries it. It goes to the machine the job is assigned to,
-    /// for a Developer ID archive, and only while the export step runs, so not while the repository's own scripts do.
-    /// A job token is refused: a VM's export runs on its host, and a guest never needs the certificate.
+    /// for a Developer ID archive, and only while the export step runs. A job token is refused: a VM's export runs on its
+    /// host, and a guest never needs the certificate.
+    ///
+    /// That does not stop a malicious build on a Mac without VMs. Its scripts run as the worker's user, can read the
+    /// machine token, and could report the step and ask here themselves during any Developer ID job on that Mac: they
+    /// would have the certificate and its key, not only the use of it. VM builds do not have this exposure; without
+    /// them, a Mac should build only repositories its owner trusts.
     ///
     /// It has to be the certificate of the app's team: the one the workflow names, else the one in the optional
     /// `JobDeveloperIDRequest`, which the worker read from the archive.

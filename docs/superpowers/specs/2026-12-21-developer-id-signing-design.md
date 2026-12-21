@@ -47,10 +47,14 @@ its role. TestFlight and App Store exports are not affected; those stay cloud-ma
 
 ## What remains exposed
 
-On a Mac that builds without VMs, build scripts run as the worker's own user. A malicious one that keeps
-running into the export could sign something with the key while the keychain exists, or use the worker's
-own credentials to ask the server for the key. That is the same trust such a Mac already has with the App Store
-Connect key. VM builds do not have this exposure, because no build code runs on the host.
+On a Mac that builds without VMs, build scripts run as the worker's own user and can read the worker's token.
+During any Developer ID job on that Mac, a malicious script could use the token to get the certificate and its
+key from the server, and so keep them, not only sign with them while the keychain exists. Decisions 4 and 5 do
+not prevent that: whoever has the token can also report that the export runs. Such a Mac is already trusted with
+the App Store Connect key in the same way.
+
+VM builds do not have this exposure: no build code runs on the host, and a VM never gets the worker's token. Use
+them, or build only repositories you trust on a Mac without VMs.
 
 ## Out of scope
 

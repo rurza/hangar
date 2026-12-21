@@ -118,7 +118,7 @@ A local Mac runs the repository's scripts on the Mac itself, as the owner, uses 
 
 You do not create the signing identity by hand. The first archive with the App Store Connect team API key (or, with an individual key, the Xcode account) creates the Apple Development identity and its private key in the login keychain. The worker reports `canSignWithoutPrompt` `false` until it exists; after the first archive, run the doctor again and, if needed, do the Access Control step above.
 
-A Mac that builds without VMs needs this Apple Development identity for Developer ID apps too: the archive step signs with it, and the Developer ID certificate only signs the export. The export works as on a VM Mac (**Developer ID exports**, above), so the Developer ID certificate in Settings › Signing is enough for that part. Build scripts here run as you, though: a malicious one that keeps running into the export could sign with that certificate, or ask the server for it as the worker does. VM builds do not have this risk.
+A Mac that builds without VMs needs this Apple Development identity for Developer ID apps too: the archive step signs with it, and the Developer ID certificate only signs the export. The export works as on a VM Mac (**Developer ID exports**, above), so the Developer ID certificate in Settings › Signing is enough for that part. Build scripts here run as you, though, and can read the worker's token. During any Developer ID job on this Mac, a malicious script could use the token to get that certificate and its key from the server and keep them, not only sign with them. VM builds do not have this risk. Without them, build only repositories you trust on this Mac.
 
 ## The install command
 
