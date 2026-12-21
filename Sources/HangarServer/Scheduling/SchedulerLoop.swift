@@ -38,6 +38,8 @@ public actor SchedulerLoop {
     let teamKey: @Sendable (_ appID: UUID) -> Bool
     /// Why a VM archive cannot sign with the server's identity right now; nil when it can.
     let signingProblem: @Sendable () -> String?
+    /// Why the server's Developer ID identity cannot sign an export of this team (nil: of any); nil when it can.
+    let developerIDProblem: @Sendable (_ teamID: String?) -> String?
     private let logger = Logger(label: "app.hangar.server.scheduler")
     private let wakes: AsyncStream<Void>
     private let wake: AsyncStream<Void>.Continuation
@@ -49,8 +51,10 @@ public actor SchedulerLoop {
         builds: BuildRepository, machines: MachineRepository, events: EventBus, config: SchedulerConfig = .init(),
         clock: any Clock<Duration> = ContinuousClock(), now: @escaping @Sendable () -> Date = Date.init,
         teamKey: @escaping @Sendable (_ appID: UUID) -> Bool = { _ in true },
-        signingProblem: @escaping @Sendable () -> String? = { nil }
+        signingProblem: @escaping @Sendable () -> String? = { nil },
+        developerIDProblem: @escaping @Sendable (_ teamID: String?) -> String? = { _ in nil }
     ) {
+        self.developerIDProblem = developerIDProblem
         self.teamKey = teamKey
         self.signingProblem = signingProblem
         self.builds = builds
@@ -170,7 +174,8 @@ public actor SchedulerLoop {
                 Self.queuedJob(
                     id: job.id, buildID: job.buildID, createdAt: job.createdAt, action: job.action, workflow: workflow,
                     // A pinned build's queued jobs carry their Mac (builds from before that only the build does).
-                    pinned: job.machineID ?? buildPin, teamKey: teamKey, signingProblem: signingProblem))
+                    pinned: job.machineID ?? buildPin, teamKey: teamKey, signingProblem: signingProblem,
+                    developerIDProblem: developerIDProblem))
         }
 
         let plan = Scheduler.plan(jobs: candidates, machines: snapshots, minFreeDiskGB: config.minFreeDiskGB)
@@ -199,19 +204,23 @@ public actor SchedulerLoop {
 
     /// The job as the scheduler judges it: what its action needs of a machine. Shared with the deploy dry run.
     /// `teamKey`: the server's App Store Connect key has an issuer ID. `signingProblem`: why the server's signing
-    /// identity is not usable (it matters to archives only).
+    /// identity is not usable (it matters to archives only). `developerIDProblem`: why the server's Developer ID
+    /// identity cannot sign for the workflow's team; asked only for an export the key cannot sign by itself. Without a
+    /// team key the Mac's Xcode account may sign, so nothing is said.
     static func queuedJob(
         id: UUID, buildID: UUID, createdAt: Date, action: WorkflowAction, workflow: Workflow, pinned: UUID?,
-        teamKey: Bool, signingProblem: String? = nil
+        teamKey: Bool, signingProblem: String? = nil, developerIDProblem: (_ teamID: String?) -> String? = { _ in nil }
     ) -> QueuedJob {
-        QueuedJob(
+        let asksForDeveloperID = action.kind == .archive && action.export == .developerID && teamKey
+        return QueuedJob(
             id: id, buildID: buildID, createdAt: createdAt, xcode: workflow.xcode, tools: workflow.tools,
             pinnedMachineID: pinned,
             simulatorPlatform: action.kind == .test && action.platform != .macOS ? action.platform : nil,
             requiredCapabilities: workflow.needsCapabilities(for: action),
             needsXcodeAccount: action.kind == .archive && !teamKey,
             signingProblem: action.kind == .archive ? signingProblem : nil,
-            signsOnHost: action.kind == .archive || action.platform == .macOS)
+            signsOnHost: action.kind == .archive || action.platform == .macOS,
+            developerIDProblem: asksForDeveloperID ? developerIDProblem(workflow.teamID) : nil, teamID: workflow.teamID)
     }
 
     /// Machine id → its assigned and running jobs, as a tick counts them.
@@ -244,13 +253,14 @@ public actor SchedulerLoop {
                 capabilities: Set(report.capabilities), paused: machine.paused, vm: true,
                 vmNotReady: machine.vmBuilds
                     ? (vm.slots > 0 ? nil : (vm.problem ?? "no VM slot is ready")) : Self.vmBuildsNotAllowed,
-                vmOwnIdentity: vm.ownIdentity)
+                vmOwnIdentity: vm.ownIdentity, developerIDIdentities: report.developerIDIdentities)
         }
         return MachineSnapshot(
             id: machine.id, name: machine.name, isOnline: machine.isOnline(now: now), freeSlots: freeSlots,
             runningJobs: runningJobs, xcodeVersions: report.xcodes.map(\.version), tools: Set(report.tools.keys),
             freeDiskGB: report.freeDiskGB, performanceCores: report.performanceCores, onACPower: report.onACPower,
             canSign: report.canSignWithoutPrompt, simulatorRuntimes: report.simulatorRuntimes,
-            capabilities: Set(report.capabilities), paused: machine.paused)
+            capabilities: Set(report.capabilities), paused: machine.paused,
+            developerIDIdentities: report.developerIDIdentities)
     }
 }

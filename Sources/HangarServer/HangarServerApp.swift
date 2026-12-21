@@ -139,7 +139,7 @@ public struct HangarServerApp: Sendable {
             // An unreadable key counts as a team key: the worker then says what is wrong, instead of every VM
             // machine refusing the job.
             teamKey: { _ in (try? ascKeys.key(.main)).map { $0?.isTeamKey ?? false } ?? true },
-            signingProblem: { signing.jobProblem() })
+            signingProblem: { signing.jobProblem() }, developerIDProblem: { developerID.jobProblem(teamID: $0) })
         cancelRequests = CancelRequests()
         buildService = BuildService(
             apps: apps, builds: builds, machines: machines, variables: variables, workflowFiles: workflowFiles,

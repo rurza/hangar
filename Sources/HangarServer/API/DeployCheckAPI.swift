@@ -125,7 +125,8 @@ extension HangarServerApp {
         for action in workflow.actions {
             let job = SchedulerLoop.queuedJob(
                 id: UUID(), buildID: UUID(), createdAt: now, action: action, workflow: workflow, pinned: pinned?.id,
-                teamKey: teamKey, signingProblem: signingProblem)
+                teamKey: teamKey, signingProblem: signingProblem,
+                developerIDProblem: { developerID.jobProblem(teamID: $0) })
             var reasons: [String: [String]] = [:]
             var runnable = false
             var free = false

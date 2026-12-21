@@ -339,3 +339,101 @@ struct FakeDeveloperIDCA {
         }
     }
 }
+
+/// A Developer ID archive is not given to a Mac that could not export it.
+@Suite(.timeLimit(.minutes(1))) struct DeveloperIDSchedulingTests {
+    static let problem = "no Developer ID certificate: import one in Settings › Signing"
+
+    struct Case: Sendable {
+        /// The teams of the Mac's own Developer ID certificates; nil: its worker does not say.
+        var own: [String]?
+        var team: String? = "TEAM123456"
+        var export = ExportMethod.developerID
+        var teamKey = true
+        /// Whether the server has a certificate that can sign it.
+        var server = false
+        var canTakeIt: Bool
+    }
+
+    @Test(arguments: [
+        Case(own: [], canTakeIt: false),
+        Case(own: ["OTHER12345"], canTakeIt: false),
+        Case(own: ["OTHER12345", "TEAM123456"], canTakeIt: true),
+        Case(own: ["OTHER12345"], team: nil, canTakeIt: true),
+        Case(own: [], server: true, canTakeIt: true),
+        // An older worker may well have one: it gets the build as it did before.
+        Case(own: nil, canTakeIt: true),
+        // An individual key leaves signing to the Mac's Xcode account.
+        Case(own: [], teamKey: false, canTakeIt: true),
+        Case(own: [], export: .appStoreConnect, canTakeIt: true),
+    ], [false, true])
+    func eligibility(_ wanted: Case, vm: Bool) {
+        // A VM Mac refuses an individual key for another reason.
+        if vm, !wanted.teamKey { return }
+        let action = WorkflowAction(scheme: "Legilo", platform: .macOS, export: wanted.export)
+        let job = SchedulerLoop.queuedJob(
+            id: UUID(), buildID: UUID(), createdAt: Date(), action: action,
+            workflow: Workflow(xcode: "27.2", teamID: wanted.team, actions: [action]), pinned: nil, teamKey: wanted.teamKey,
+            developerIDProblem: { _ in wanted.server ? nil : Self.problem })
+        var report = WorkerAPITests.report()
+        report.developerIDIdentities = wanted.own?.map {
+            KeychainIdentity(sha1: $0, name: "Developer ID Application: Acme (\($0))", teamID: $0, expiresAt: .distantFuture)
+        }
+        if vm {
+            report.vm = VMReport(
+                slots: 1, configuredSlots: 1, freeSlots: 1, storageFreeGB: 200, networkFilter: true,
+                images: [VMImageInfo(name: "xcode-27.2", macOS: "26.6.2", xcode: "27.2")])
+        }
+        let mac = SchedulerLoop.snapshot(
+            Machine(id: UUID(), name: "mini", lastSeenAt: Date(), report: report, createdAt: Date(), vmBuilds: vm),
+            runningJobs: 0, now: Date())
+        #expect(Scheduler.ineligibility(of: job, on: mac, minFreeDiskGB: 20) == (wanted.canTakeIt ? [] : [.noDeveloperID(Self.problem)]))
+    }
+
+    /// The deploy check blocks (nothing is compiled, no build number spent), and a build queued anyway waits with the
+    /// reason, until the server has a certificate of the workflow's team.
+    @Test func theDeployCheckAndTheQueueAskTheServersCertificateForTheWorkflowsTeam() async throws {
+        let now = ManualNow(WorkerAPITests.t0)
+        let fixture = try APIFixture(now: { now() })
+        let server = fixture.server
+        try fixture.createApp()
+        try fixture.storeASCKey(keyID: "KEY", issuerID: "issuer", privateKey: "PEM")
+        fixture.host.state.withLock {
+            $0.files[WorkflowFile.path] = """
+                version: 1
+                workflows:
+                  release:
+                    project: Legilo.xcodeproj
+                    xcode: "27.2"
+                    team: TEAM123456
+                    actions:
+                      - { scheme: Legilo, platform: macos, export: developer-id }
+                """
+        }
+        var report = WorkerAPITests.report()
+        report.developerIDIdentities = []
+        let mini = try server.machines.create(name: "mini").0
+        try server.machines.updateReport(id: mini.id, report: report, seenAt: now())
+        let build = try await server.buildService.deploy(DeployRequest(app: "legilo", workflow: "release", ref: "main"))
+        let jobID = try #require(build.jobs.first?.id)
+        try await fixture.test { client throws in
+            func check() async throws -> DeployCheck {
+                try await client.execute(uri: "/api/v1/apps/legilo/deploy-check?workflow=release&ref=main", method: .get) {
+                    try decode(DeployCheck.self, $0)
+                }
+            }
+            let missing = "no Developer ID certificate for team TEAM123456: import one in Settings › Signing"
+            #expect(try await check().blocking.map(\.reasons) == [["mini": [missing]]])
+            try await server.scheduler.tick()
+            #expect(try server.builds.job(id: jobID)?.queueNote == "mini: \(missing)")
+
+            try DeveloperIDExportTests.store(server, team: "OTHER12345")
+            #expect(try await !check().canDeploy)
+
+            try DeveloperIDExportTests.store(server)
+            #expect(try await check().canDeploy)
+            try await server.scheduler.tick()
+            #expect(try server.builds.job(id: jobID)?.machineID == mini.id)
+        }
+    }
+}

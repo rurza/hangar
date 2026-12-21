@@ -22,12 +22,19 @@ public struct QueuedJob: Sendable {
     /// The job signs with the machine's keychain on a host: an archive, or a macOS test (its code runs signed).
     /// A simulator test signs ad hoc and needs no identity.
     public var signsOnHost: Bool
+    /// A Developer ID archive exported with a team key while the server has no certificate that can sign it: why. Only
+    /// a machine with its own Developer ID certificate can take it then.
+    public var developerIDProblem: String?
+    /// The team the workflow names, which that certificate must be for; nil when it names none.
+    public var teamID: String?
 
     public init(
         id: UUID, buildID: UUID, createdAt: Date, xcode: String, tools: [String], pinnedMachineID: UUID?,
         simulatorPlatform: Platform? = nil, requiredCapabilities: Set<String> = [], needsXcodeAccount: Bool = false,
-        signingProblem: String? = nil, signsOnHost: Bool = true
+        signingProblem: String? = nil, signsOnHost: Bool = true, developerIDProblem: String? = nil, teamID: String? = nil
     ) {
+        self.developerIDProblem = developerIDProblem
+        self.teamID = teamID
         self.signsOnHost = signsOnHost
         self.signingProblem = signingProblem
         self.simulatorPlatform = simulatorPlatform
@@ -68,13 +75,18 @@ public struct MachineSnapshot: Sendable {
     public var vmNotReady: String?
     /// The VM machine's worker holds its own signing identity (`VMReport.ownIdentity`), which overrides the server's.
     public var vmOwnIdentity: Bool
+    /// The Developer ID identities in the Mac's own keychain (a VM Mac exports outside its VMs, so its host's count);
+    /// nil when its worker does not report them.
+    public var developerIDIdentities: [KeychainIdentity]?
 
     public init(
         id: UUID, name: String, isOnline: Bool, freeSlots: Int, runningJobs: Int, xcodeVersions: [String],
         tools: Set<String>, freeDiskGB: Double, performanceCores: Int, onACPower: Bool, canSign: Bool,
         simulatorRuntimes: [String] = [], capabilities: Set<String> = [], paused: Bool = false,
-        vm: Bool = false, vmNotReady: String? = nil, vmOwnIdentity: Bool = false
+        vm: Bool = false, vmNotReady: String? = nil, vmOwnIdentity: Bool = false,
+        developerIDIdentities: [KeychainIdentity]? = nil
     ) {
+        self.developerIDIdentities = developerIDIdentities
         self.vmOwnIdentity = vmOwnIdentity
         self.vm = vm
         self.vmNotReady = vmNotReady
@@ -92,6 +104,13 @@ public struct MachineSnapshot: Sendable {
         self.performanceCores = performanceCores
         self.onACPower = onACPower
         self.canSign = canSign
+    }
+
+    /// Whether the Mac can sign a Developer ID export of `teamID` (nil: of any team) by itself. One whose worker does
+    /// not say counts as able, as before it was asked.
+    func hasDeveloperID(teamID: String?) -> Bool {
+        guard let developerIDIdentities else { return true }
+        return developerIDIdentities.contains { teamID == nil || $0.teamID == teamID }
     }
 }
 
@@ -119,6 +138,8 @@ public enum Ineligibility: Equatable, Sendable, CustomStringConvertible {
     /// A VM archive while the server has no usable signing identity, and why ("… create or import one in Settings ›
     /// Signing").
     case noSigningIdentity(String)
+    /// A Developer ID archive that neither the Mac's own certificate nor the server's can sign, and why.
+    case noDeveloperID(String)
 
     public var description: String {
         switch self {
@@ -127,7 +148,7 @@ public enum Ineligibility: Equatable, Sendable, CustomStringConvertible {
         case .paused: "builds paused"
         case .vmNotReady(let problem): "VM builds not ready: \(problem)"
         case .noVMImage(let version): "no VM image with Xcode \(version)"
-        case .noSigningIdentity(let problem): problem
+        case .noSigningIdentity(let problem), .noDeveloperID(let problem): problem
         case .xcodeMissing(let version): "Xcode \(version) not installed"
         case .lowDisk(let free, let minimum): "only \(Self.gigabytes(free)) GB free (needs \(Self.gigabytes(minimum)) GB)"
         case .toolMissing(let tool): "\(tool) not installed"
@@ -237,6 +258,10 @@ public enum Scheduler {
         if job.needsXcodeAccount, machine.vm { reasons.append(.needsTeamKey) }
         // A VM signs with the server's identity (or its worker's own); a host with its own keychain, as before.
         if machine.vm, !machine.vmOwnIdentity, let problem = job.signingProblem { reasons.append(.noSigningIdentity(problem)) }
+        // Host and VM Macs alike: the export runs on the Mac itself, and signs with its certificate or the server's.
+        if let problem = job.developerIDProblem, !machine.hasDeveloperID(teamID: job.teamID) {
+            reasons.append(.noDeveloperID(problem))
+        }
         if let platform = job.simulatorPlatform,
             !machine.simulatorRuntimes.contains(where: { $0.hasPrefix(platform.ciName + " ") })
         {
