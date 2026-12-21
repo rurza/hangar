@@ -18,7 +18,7 @@ public struct SetupEnvironment: Sendable {
     public var isLocalPeer: (@Sendable (String?) -> Bool)?
     /// This Mac's chip and disk, for the build mode "Use This Mac" suggests. Nil: `LocalMacFacts.read(home:)`.
     public var localMacFacts: (@Sendable () -> LocalMacFacts)?
-    /// The Apple Development identities in this user's keychains, and their export. Nil: the login keychain.
+    /// The signing identities in this user's keychains, and their export. Nil: the login keychain.
     public var keychain: (any KeychainIdentitySource)?
 
     public init(
