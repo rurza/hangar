@@ -52,13 +52,13 @@ private final class ExportingRunner: ProcessRunner {
 
     private func run(
         _ runner: any ProcessRunner, exportPath: String, method: ExportMethod = .developerID,
-        destination: String = "export", signing: SigningMode = .cloudManaged, jobDirectory: String? = nil,
+        destination: String = "export", jobDirectory: String? = nil,
         key: ASCKeyArguments? = ExportStepTests.key
     ) async throws -> ExportResult {
         try await ExportStep(runner: runner).run(
             archivePath: "/jobs/1/archive/Legilo.xcarchive", method: method, destination: destination,
             exportPath: exportPath,
-            jobDirectory: jobDirectory ?? (exportPath as NSString).deletingLastPathComponent, teamID: "TEAM123456", developerDir: "/dev", key: key, signing: signing,
+            jobDirectory: jobDirectory ?? (exportPath as NSString).deletingLastPathComponent, teamID: "TEAM123456", developerDir: "/dev", key: key,
             environment: ["PATH": "/usr/bin"], log: { _ in })
     }
 
@@ -155,16 +155,6 @@ private final class ExportingRunner: ProcessRunner {
         await #expect(throws: ExportError.xcodebuildFailed(exitCode: 70)) {
             _ = try await run(runner, exportPath: exportPath)
         }
-    }
-
-    @Test func temporaryKeychainUnsupportedInPhase1() async throws {
-        let exportPath = tempDirectory() + "/export"
-        let runner = RecordingProcessRunner()
-        await #expect(throws: ExportError.unsupportedSigningMode) {
-            _ = try await run(runner, exportPath: exportPath, signing: .temporaryKeychain(p12Path: "/c.p12", password: "x"))
-        }
-        #expect(runner.commands.isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: exportPath))
     }
 
     @Test func refusesToClearPathsOutsideTheJobDirectory() async throws {

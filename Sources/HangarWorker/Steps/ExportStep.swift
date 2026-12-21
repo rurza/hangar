@@ -1,21 +1,12 @@
 import Foundation
 import HangarCore
 
-/// How the export is signed. Phase 1 only supports Apple's cloud-managed signing; `.temporaryKeychain` is the slot
-/// Phase 2 fills in without changing `ExportStep`'s signature.
-public enum SigningMode: Sendable {
-    case cloudManaged
-    case temporaryKeychain(p12Path: String, password: String)
-}
-
 public enum ExportError: Error, Equatable, CustomStringConvertible {
     case xcodebuildFailed(exitCode: Int32)
-    case unsupportedSigningMode
 
     public var description: String {
         switch self {
         case .xcodebuildFailed(let exitCode): "xcodebuild -exportArchive exited with status \(exitCode)"
-        case .unsupportedSigningMode: "temporary-keychain signing is not supported yet"
         }
     }
 }
@@ -72,11 +63,9 @@ public struct ExportStep: Sendable {
     public func run(
         archivePath: String, method: ExportMethod, destination: String, exportPath: String, jobDirectory: String,
         teamID: String?,
-        developerDir: String, key: ASCKeyArguments?, signing: SigningMode, environment: [String: String],
+        developerDir: String, key: ASCKeyArguments?, environment: [String: String],
         log: @escaping @Sendable (String) -> Void
     ) async throws -> ExportResult {
-        guard case .cloudManaged = signing else { throw ExportError.unsupportedSigningMode }
-
         // Start from an empty directory so an old artifact is never mistaken for this export's output.
         let fileManager = FileManager.default
         try SafeRemoval.removeItem(atPath: exportPath, within: jobDirectory)

@@ -511,7 +511,7 @@ public struct JobRunner: Sendable {
                     try await ExportStep(runner: runner).run(
                         archivePath: archivePath, method: export, destination: "export", exportPath: layout.export,
                         jobDirectory: layout.jobDirectory, teamID: workflow.teamID, developerDir: prepared.developerDir,
-                        key: key, signing: .cloudManaged, environment: prepared.xcodebuildEnvironment,
+                        key: key, environment: prepared.xcodebuildEnvironment,
                         log: log.lines(StepName.export))
                 }
             }
