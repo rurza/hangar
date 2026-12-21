@@ -281,6 +281,25 @@ enum Migrations {
                 UPDATE machines SET vm_builds = 1 WHERE json_extract(report_json, '$.vm') IS NOT NULL;
                 """)
         }
+        // The owner's Developer ID Application identity (Developer ID signing design): the columns of
+        // `signing_identity`, which one repository reads and writes, in a table of its own, so neither identity can
+        // replace the other. Always imported: `asc_certificate_id` stays NULL.
+        migrator.registerMigration("v15") { db in
+            try db.execute(sql: """
+                CREATE TABLE developer_id_identity (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    sealed_p12 BLOB NOT NULL,
+                    sealed_password BLOB NOT NULL,
+                    name TEXT NOT NULL,
+                    team_id TEXT NOT NULL,
+                    serial_number TEXT NOT NULL,
+                    expires_at DOUBLE NOT NULL,
+                    created_at DOUBLE NOT NULL,
+                    origin TEXT NOT NULL,
+                    asc_certificate_id TEXT
+                );
+                """)
+        }
         return migrator
     }
 }

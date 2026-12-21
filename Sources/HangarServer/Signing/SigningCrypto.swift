@@ -2,7 +2,7 @@ import Foundation
 import HangarCore
 import Security
 
-/// The key, CSR and PKCS#12 work behind the server's signing identity. The private key is made in process (Security
+/// The key, CSR and PKCS#12 work behind the server's signing identities. The private key is made in process (Security
 /// framework, not stored in any keychain); `/usr/bin/openssl` (LibreSSL) builds the CSR and the `.p12`. Secrets reach
 /// it only through 0600 files in a private 0700 directory, or on standard input (`-passin stdin`, `-passout stdin`),
 /// never on its command line; the directory is deleted when the work is done.
@@ -36,28 +36,52 @@ struct SigningCrypto: Sendable {
         }
     }
 
-    /// The `.p12` of the workspace's key and `certificate` (DER), under a new random password.
-    func makeP12(_ workspace: SigningWorkspace, certificate: Data, friendlyName: String) async throws -> JobSigningIdentity {
+    /// The `.p12` of the workspace's key and `certificate` (DER), under a new random password, with the certificates
+    /// that issued it when they are to travel along.
+    func makeP12(
+        _ workspace: SigningWorkspace, certificate: Data, friendlyName: String, issuers: [Data] = []
+    ) async throws -> JobSigningIdentity {
         try workspace.write(Data(Self.pem(certificate, label: "CERTIFICATE").utf8), to: workspace.certificate)
+        var arguments = ["pkcs12", "-export", "-inkey", workspace.key, "-in", workspace.certificate, "-name", friendlyName]
+        if !issuers.isEmpty {
+            let pem = issuers.map { Self.pem($0, label: "CERTIFICATE") }.joined()
+            try workspace.write(Data(pem.utf8), to: workspace.issuers)
+            arguments += ["-certfile", workspace.issuers]
+        }
         let password = Self.randomPassword()
         try workspace.write(Data(), to: workspace.p12)
         try await require(
-            ["pkcs12", "-export", "-inkey", workspace.key, "-in", workspace.certificate, "-name", friendlyName,
-             "-passout", "stdin", "-out", workspace.p12],
-            input: password, what: "build the .p12")
+            arguments + ["-passout", "stdin", "-out", workspace.p12], input: password, what: "build the .p12")
         guard let p12 = FileManager.default.contents(atPath: workspace.p12), !p12.isEmpty else {
             throw SigningCryptoError.failed("build the .p12")
         }
         return JobSigningIdentity(p12: p12, password: password)
     }
 
-    /// Opens an owner's `.p12`: its certificate and key, checked to belong together, then packed again as a `.p12`
-    /// under a new random password, so the owner's password is not kept and every stored identity is alike.
-    func repack(p12: Data, password: String) async throws -> (JobSigningIdentity, certificate: Data) {
+    /// Opens an owner's `.p12`: its certificate and key, checked to belong together, the key left in a workspace the
+    /// caller deletes. `makeP12` then packs them again under a new random password, so the owner's password is not
+    /// kept and every stored identity is alike.
+    func open(p12: Data, password: String) async throws -> (SigningWorkspace, certificate: Data) {
         guard !password.contains(where: \.isNewline) else { throw SigningCryptoError.wrongPassword }
         let workspace = try SigningWorkspace(parent: workParent)
-        defer { workspace.remove() }
-        let source = workspace.directory + "/source.p12"
+        do {
+            return (workspace, try await certificate(in: workspace, p12: p12, password: password))
+        } catch {
+            workspace.remove()
+            throw error
+        }
+    }
+
+    /// The certificates the opened `.p12` held besides the identity's own.
+    func otherCertificates(in workspace: SigningWorkspace, password: String) async throws -> [Data] {
+        let pem = try await output(
+            ["pkcs12", "-in", workspace.source, "-cacerts", "-nokeys", "-passin", "stdin"], input: password,
+            what: "read the .p12's certificates")
+        return Self.pemBlocks(pem, label: "CERTIFICATE")
+    }
+
+    private func certificate(in workspace: SigningWorkspace, p12: Data, password: String) async throws -> Data {
+        let source = workspace.source
         try workspace.write(p12, to: source)
         let certificatePEM: String
         do {
@@ -80,8 +104,7 @@ struct SigningCrypto: Sendable {
         guard Self.firstPEMBlock(keyPublic, label: "PUBLIC KEY") == Self.firstPEMBlock(certificatePublic, label: "PUBLIC KEY") else {
             throw SigningCryptoError.keyMismatch
         }
-        let name = (try? CertificateFacts(der: certificate).commonName) ?? "Apple Development"
-        return (try await makeP12(workspace, certificate: certificate, friendlyName: name), certificate)
+        return certificate
     }
 
     // MARK: Plumbing
@@ -130,12 +153,20 @@ struct SigningCrypto: Sendable {
     }
 
     /// The DER of the first `label` block in `text`.
-    static func firstPEMBlock(_ text: String, label: String) -> Data? {
-        guard let start = text.range(of: "-----BEGIN \(label)-----"),
-            let end = text.range(of: "-----END \(label)-----", range: start.upperBound..<text.endIndex)
-        else { return nil }
-        let body = text[start.upperBound..<end.lowerBound].filter { !$0.isWhitespace }
-        return Data(base64Encoded: String(body))
+    static func firstPEMBlock(_ text: String, label: String) -> Data? { pemBlocks(text, label: label).first }
+
+    /// The DER of every `label` block in `text`, in order.
+    static func pemBlocks(_ text: String, label: String) -> [Data] {
+        var blocks: [Data] = []
+        var rest = text[...]
+        while let start = rest.range(of: "-----BEGIN \(label)-----"),
+            let end = rest.range(of: "-----END \(label)-----", range: start.upperBound..<rest.endIndex)
+        {
+            let body = rest[start.upperBound..<end.lowerBound].filter { !$0.isWhitespace }
+            if let der = Data(base64Encoded: String(body)) { blocks.append(der) }
+            rest = rest[end.upperBound...]
+        }
+        return blocks
     }
 }
 
@@ -145,6 +176,10 @@ struct SigningWorkspace: Sendable {
     var key: String { directory + "/key.pem" }
     var certificate: String { directory + "/certificate.pem" }
     var p12: String { directory + "/identity.p12" }
+    /// The owner's own `.p12`, as uploaded.
+    var source: String { directory + "/source.p12" }
+    /// The certificates that issued `certificate`.
+    var issuers: String { directory + "/issuers.pem" }
 
     init(parent: String) throws {
         try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)

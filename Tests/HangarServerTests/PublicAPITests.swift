@@ -73,7 +73,8 @@ final class FakeTailnet: TailnetIdentifying {
     }
 }
 
-/// A server on a temporary data directory and an in-memory database.
+/// A server on a temporary data directory and an in-memory database. It finds a Developer ID certificate's issuer only
+/// in the `.p12` itself: the live lookup may ask Apple.
 struct APIFixture {
     /// Stores the server's App Store Connect key, as Settings › App Store Connect does after testing it.
     func storeASCKey(keyID: String, issuerID: String?, privateKey: String) throws {
@@ -93,7 +94,8 @@ struct APIFixture {
         iconTransport: any HTTPTransport = StubTransport(), workerBinaryPath: String? = nil, port: Int = 8787,
         githubTransport: any HTTPTransport = StubTransport(), setup: SetupEnvironment? = nil,
         tailnet: FakeTailnet = FakeTailnet(), ownerCheck: (any OwnerIdentifying)? = FixedOwner("owner@github"),
-        mcpTransport: any HTTPTransport = StubTransport()
+        mcpTransport: any HTTPTransport = StubTransport(),
+        certificateIssuers: @escaping CertificateIssuers = { _, others in others }
     ) throws {
         directory = TestScratch.directory("api")
         let database = try HangarServer.Database(path: ":memory:")
@@ -104,7 +106,7 @@ struct APIFixture {
                 workerBinaryPath: workerBinaryPath), database: database, tailnet: tailnet,
             appStoreConnectFactory: appStoreConnectFactory, sourceHost: host, clock: clock,
             numberSources: sources.map { sources in { @Sendable in sources } }, iconTransport: iconTransport, githubTransport: githubTransport,
-            now: now, setup: setup ?? Self.inertSetup(directory), ownerCheck: ownerCheck,
+            now: now, setup: setup ?? Self.inertSetup(directory), certificateIssuers: certificateIssuers, ownerCheck: ownerCheck,
             mcpTransport: mcpTransport)
     }
 

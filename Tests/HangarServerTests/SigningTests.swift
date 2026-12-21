@@ -10,7 +10,7 @@ import Testing
 @testable import HangarServer
 
 /// Runs `/usr/bin/openssl` for the test's own certificates; fails the test when it fails.
-private func openssl(_ arguments: [String], input: String? = nil) async throws -> String {
+func openssl(_ arguments: [String], input: String? = nil) async throws -> String {
     let outcome = try await LiveProcessRunner().run(
         ProcessCommand(
             executable: "/usr/bin/openssl", arguments: arguments, environment: ["PATH": "/usr/bin:/bin"],
@@ -22,7 +22,8 @@ private func openssl(_ arguments: [String], input: String? = nil) async throws -
 
 private enum SigningTestError: Error { case openssl(String) }
 
-private func scratch() throws -> String {
+/// A new directory for one test's certificates.
+func scratch() throws -> String {
     let path = TestScratch.directory("signing").path
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     return path

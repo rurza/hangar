@@ -27,6 +27,8 @@ public struct HangarServerApp: Sendable {
     public let variables: VariableRepository
     /// The one Apple Development identity VM archives sign with; created or imported only on the owner's request.
     public let signing: SigningIdentityService
+    /// The owner's Developer ID Application identity, lent to Macs without their own for the length of an export.
+    public let developerID: SigningIdentityService
     /// The development profiles VM archives sign with in their guests.
     public let profiles: DevelopmentProfileService
     public let workflowFiles: WorkflowFileRepository
@@ -75,7 +77,8 @@ public struct HangarServerApp: Sendable {
     /// read the stored App Store Connect key on every use so credentials set after start-up take effect. `iconTransport`
     /// carries the public iTunes lookup that finds icons App Store Connect has none for; `githubTransport` the
     /// repository list and the token's account. `setup` is this Mac as the first-run setup sees it. `signingRunner`
-    /// runs `/usr/bin/openssl` for the signing identity. `tailnet` says whose a peer's tailnet device is: the owner
+    /// runs `/usr/bin/openssl` for the signing identities, and `certificateIssuers` finds what issued a Developer ID
+    /// certificate (it may use the network). `tailnet` says whose a peer's tailnet device is: the owner
     /// check. It has no default, so nothing builds a server that trusts every peer by accident. `ownerCheck` replaces
     /// the check built on it (tests).
     public init(
@@ -86,7 +89,8 @@ public struct HangarServerApp: Sendable {
         iconTransport: any HTTPTransport = URLSessionTransport(),
         githubTransport: any HTTPTransport = URLSessionTransport(),
         now: @escaping @Sendable () -> Date = Date.init, setup: SetupEnvironment = .live(),
-        signingRunner: any ProcessRunner = LiveProcessRunner(), ownerCheck: (any OwnerIdentifying)? = nil,
+        signingRunner: any ProcessRunner = LiveProcessRunner(),
+        certificateIssuers: @escaping CertificateIssuers = CertificateChain.issuers, ownerCheck: (any OwnerIdentifying)? = nil,
         mcpTransport: any HTTPTransport = URLSessionTransport()
     ) throws {
         self.mcpTransport = mcpTransport
@@ -111,8 +115,14 @@ public struct HangarServerApp: Sendable {
             repository: SigningIdentityRepository(database: database, box: box),
             crypto: SigningCrypto(runner: signingRunner, workParent: configuration.dataDirectory),
             credentials: { try Self.appStoreConnectCredentials(keys: ascKeys) }, factory: appStoreConnectFactory,
-            now: now)
+            issuers: certificateIssuers, now: now)
         self.signing = signing
+        let developerID = SigningIdentityService(
+            repository: SigningIdentityRepository(database: database, box: box, kind: .developerID),
+            crypto: SigningCrypto(runner: signingRunner, workParent: configuration.dataDirectory),
+            // No key: it never asks Apple for anything.
+            credentials: { nil }, factory: appStoreConnectFactory, issuers: certificateIssuers, now: now)
+        self.developerID = developerID
         profiles = DevelopmentProfileService(
             credentials: { try Self.appStoreConnectCredentials(keys: ascKeys) },
             developmentKey: { try ascKeys.key(.development) },

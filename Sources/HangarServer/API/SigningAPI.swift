@@ -2,9 +2,10 @@ import Foundation
 import HangarCore
 import Hummingbird
 
-/// Settings › Signing: the server's one Apple Development identity. `GET` shows what it says about itself, never
-/// the `.p12` or its password. Creating, importing and removing it take the owner (the web UI or the CLI): no API
-/// token may (`APITokenPolicy` has no scope for them), so neither may an agent through `hangar mcp`.
+/// Settings › Signing: the server's Apple Development identity (`signing`) and the owner's Developer ID one
+/// (`signing/developer-id`). `GET` shows what an identity says about itself, never the `.p12` or its password.
+/// Creating, importing and removing take the owner (the web UI or the CLI): no API token may (`APITokenPolicy` has no
+/// scope for them), so neither may an agent through `hangar mcp`.
 extension HangarServerApp {
     func addSigningRoutes(to api: APIGroup) {
         api.get("signing") { _, _ in
@@ -18,6 +19,17 @@ extension HangarServerApp {
             let input = try await request.decode(as: ImportSigningIdentityRequest.self, context: context)
             return try Response.json(try await signing.importIdentity(p12: input.p12, password: input.password), status: .created)
         }
+        // The Developer ID identity: imported and removed, never created or revoked.
+        api.get("signing/developer-id") { _, _ in
+            try Response.json(try developerID.status())
+        }
+        api.post("signing/developer-id/import") { request, context in
+            let input = try await request.decode(as: ImportSigningIdentityRequest.self, context: context)
+            return try Response.json(try await developerID.importIdentity(p12: input.p12, password: input.password), status: .created)
+        }
+        api.delete("signing/developer-id") { _, _ in
+            try Response.json(try await developerID.remove())
+        }
         // The server Mac's own keychain: only from that Mac, since the export prompt appears there.
         api.get("signing/keychain") { _, context in
             try requireLocal(context)
@@ -29,11 +41,7 @@ extension HangarServerApp {
             let input = try await request.decode(as: ImportKeychainIdentityRequest.self, context: context)
             if input.machineID == nil { try requireLocal(context) }
             // Refused before macOS asks about the key, not after.
-            if let existing = try signing.status().identity {
-                throw APIError(
-                    code: "signing_identity_exists",
-                    message: "Hangar already has a signing certificate (\(existing.name)). Remove it first to use another.")
-            }
+            try signing.requireNoneStored()
             if let machineID = input.machineID {
                 guard let machine = try machines.find(nameOrID: machineID.uuidString) else {
                     throw APIError(code: "machine_not_found", message: "No machine \(machineID.uuidString).")
@@ -67,7 +75,7 @@ extension HangarServerApp {
     func keychainIdentities() async throws -> [KeychainIdentity] {
         let source = keychainSource
         let date = self.now()
-        return try await offPool {
+        return try await offCooperativePool {
             do { return try source.developmentIdentities(now: date) } catch let error as KeychainIdentityError {
                 throw APIError(code: "keychain_unavailable", message: error.description)
             }
@@ -77,17 +85,11 @@ extension HangarServerApp {
     /// Off the cooperative pool: the export waits for the owner to answer macOS's prompt about the private key.
     func exportFromKeychain(sha1: String, password: String) async throws -> Data {
         let source = keychainSource
-        return try await offPool {
+        return try await offCooperativePool {
             do { return try source.exportP12(sha1: sha1, password: password) } catch let error as KeychainIdentityError {
                 if case .notFound = error { throw APIError(code: "not_found", message: error.description) }
                 throw APIError(code: "keychain_export_refused", message: error.description)
             }
-        }
-    }
-
-    private func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(with: Result { try work() }) }
         }
     }
 }

@@ -334,6 +334,7 @@ final class Counter: Sendable {
         DELETE machines/:id/vm-builds owner
         DELETE settings/development-key owner
         DELETE signing owner
+        DELETE signing/developer-id owner
         DELETE variable-groups/:group owner
         DELETE variable-groups/:group/variables/:name owner
         DELETE variables/:name owner
@@ -373,6 +374,7 @@ final class Counter: Sendable {
         GET setup/github owner
         GET setup/local-worker owner
         GET signing read
+        GET signing/developer-id read
         GET signing/keychain owner
         GET signing/keychain/imports/:id owner
         GET variable-groups read
@@ -399,6 +401,7 @@ final class Counter: Sendable {
         POST setup/github/use-gh owner
         POST setup/local-worker owner
         POST signing/certificate owner
+        POST signing/developer-id/import owner
         POST signing/import owner
         POST signing/keychain/import owner
         POST variable-groups owner

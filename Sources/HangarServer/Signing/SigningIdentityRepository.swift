@@ -2,28 +2,39 @@ import Foundation
 import GRDB
 import HangarCore
 
-/// The server's one signing identity, sealed with the master key like a secret variable: the `.p12` (as base64) and
-/// its password each in their own sealed blob. Only `identity()` opens them, for a VM archive's assignment.
+/// The server's one signing identity of a kind, sealed with the master key like a secret variable: the `.p12` (as
+/// base64) and its password each in their own sealed blob. Only `identity()` opens them, for a VM archive's assignment
+/// or a Developer ID export.
 public struct SigningIdentityRepository: Sendable {
     let database: Database
     let box: SecretBox
+    let kind: SigningIdentityKind
 
-    public init(database: Database, box: SecretBox) {
+    public init(database: Database, box: SecretBox, kind: SigningIdentityKind = .development) {
         self.database = database
         self.box = box
+        self.kind = kind
+    }
+
+    /// Each kind has its own table with the same columns, so neither identity can replace the other.
+    private var table: String {
+        switch kind {
+        case .development: "signing_identity"
+        case .developerID: "developer_id_identity"
+        }
     }
 
     /// What the identity says about itself; nil when there is none.
     public func info() throws -> SigningIdentityInfo? {
         try database.read { db in
-            try Row.fetchOne(db, sql: "SELECT * FROM signing_identity WHERE id = 1").map(Self.info)
+            try Row.fetchOne(db, sql: "SELECT * FROM \(table) WHERE id = 1").map(Self.info)
         }
     }
 
     /// The `.p12` and its password; nil when there is none.
     public func identity() throws -> JobSigningIdentity? {
         guard let row = try database.read({ db in
-            try Row.fetchOne(db, sql: "SELECT sealed_p12, sealed_password FROM signing_identity WHERE id = 1")
+            try Row.fetchOne(db, sql: "SELECT sealed_p12, sealed_password FROM \(table) WHERE id = 1")
         }) else { return nil }
         guard let p12 = Data(base64Encoded: try box.open(row["sealed_p12"] as Data)) else {
             throw SigningCryptoError.failed("read the stored identity")
@@ -38,7 +49,7 @@ public struct SigningIdentityRepository: Sendable {
         try database.write { db in
             try db.execute(
                 sql: """
-                    INSERT OR REPLACE INTO signing_identity
+                    INSERT OR REPLACE INTO \(table)
                         (id, sealed_p12, sealed_password, name, team_id, serial_number, expires_at, created_at, origin, asc_certificate_id)
                     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
@@ -53,12 +64,12 @@ public struct SigningIdentityRepository: Sendable {
     @discardableResult
     public func remove() throws -> Bool {
         try database.write { db in
-            try db.execute(sql: "DELETE FROM signing_identity WHERE id = 1")
+            try db.execute(sql: "DELETE FROM \(table) WHERE id = 1")
             return db.changesCount > 0
         }
     }
 
-    // MARK: Creations (the 24-hour guard)
+    // MARK: Creations (the 24-hour guard; development only)
 
     /// Records that Hangar is about to ask App Store Connect for a certificate; returns the record's id.
     public func recordCreation(at date: Date) throws -> String {

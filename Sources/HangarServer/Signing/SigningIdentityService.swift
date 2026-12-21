@@ -3,7 +3,10 @@ import HangarAppStoreConnect
 import HangarCore
 import Logging
 
-/// The server's one Apple Development identity, which every VM archive signs with (VM builds design, *Signing*).
+/// One of the server's signing identities, by its repository's kind: the Apple Development identity every VM archive
+/// signs with (VM builds design, *Signing*), or the owner's Developer ID identity, for exports on Macs without their
+/// own (Developer ID signing design). A Developer ID identity is only ever imported and removed: Apple allows few of
+/// them, and revoking one breaks apps already shipped. The rest is about the development one.
 ///
 /// Hangar creates a certificate only when the owner asks (Settings › Signing, `hangar signing create`), never from a
 /// job, a worker or an MCP tool, and at most once:
@@ -21,17 +24,23 @@ public actor SigningIdentityService {
     /// The configured App Store Connect key, nil when there is none; read on every use.
     let credentials: @Sendable () throws -> ASCCredentials?
     let factory: @Sendable (ASCCredentials) -> any AppStoreConnectClient
+    /// Finds what issued an imported Developer ID certificate, to store it along.
+    let issuers: CertificateIssuers
     let now: @Sendable () -> Date
     private let logger = Logger(label: "app.hangar.server.signing")
     /// Set while a create, import or remove runs: the actor is reentrant across its awaits, so a second request
     /// would otherwise see the identity as it was before the first one finished.
     private var busy = false
 
+    nonisolated var kind: SigningIdentityKind { repository.kind }
+
     init(
         repository: SigningIdentityRepository, crypto: SigningCrypto,
         credentials: @escaping @Sendable () throws -> ASCCredentials?,
-        factory: @escaping @Sendable (ASCCredentials) -> any AppStoreConnectClient, now: @escaping @Sendable () -> Date
+        factory: @escaping @Sendable (ASCCredentials) -> any AppStoreConnectClient,
+        issuers: @escaping CertificateIssuers, now: @escaping @Sendable () -> Date
     ) {
+        self.issuers = issuers
         self.repository = repository
         self.crypto = crypto
         self.credentials = credentials
@@ -42,18 +51,23 @@ public actor SigningIdentityService {
     // MARK: Reading
 
     public nonisolated func status() throws -> SigningStatus {
-        Self.status(info: try repository.info(), lastCreation: try repository.lastCreation(), now: now())
+        let info = try repository.info()
+        guard kind == .development else {
+            return SigningStatus(
+                state: Self.state(of: info, now: now()), identity: info, canCreate: false,
+                createBlockedReason: "Hangar does not create Developer ID certificates. Import one you have.")
+        }
+        return Self.status(info: info, lastCreation: try repository.lastCreation(), now: now())
+    }
+
+    private static func state(of info: SigningIdentityInfo?, now: Date) -> SigningStatus.State {
+        guard let info else { return .none }
+        if info.expiresAt <= now { return .expired }
+        return info.expiresAt.timeIntervalSince(now) <= renewalWindow ? .expiring : .active
     }
 
     static func status(info: SigningIdentityInfo?, lastCreation: Date?, now: Date) -> SigningStatus {
-        let state: SigningStatus.State
-        if let info {
-            if info.expiresAt <= now { state = .expired }
-            else if info.expiresAt.timeIntervalSince(now) <= renewalWindow { state = .expiring }
-            else { state = .active }
-        } else {
-            state = .none
-        }
+        let state = state(of: info, now: now)
         let next = lastCreation.map { $0.addingTimeInterval(creationInterval) }.flatMap { $0 > now ? $0 : nil }
         var blocked: String?
         if state == .active, let info {
@@ -65,20 +79,32 @@ public actor SigningIdentityService {
             state: state, identity: info, canCreate: blocked == nil, createBlockedReason: blocked, nextCreationAt: next)
     }
 
-    /// Why a VM archive cannot sign with the server's identity right now; nil when it can.
-    public nonisolated func jobProblem() -> String? {
-        guard let info = try? repository.info() else {
-            return "Hangar has no signing certificate for VM archives: create or import one in Settings › Signing"
-        }
-        if info.expiresAt <= now() {
+    /// Why a job cannot sign with this identity right now; nil when it can. `teamID` is the team a Developer ID
+    /// export's workflow names; without one any team will do.
+    public nonisolated func jobProblem(teamID: String? = nil) -> String? {
+        let info = try? repository.info()
+        switch kind {
+        case .development:
+            guard let info else {
+                return "Hangar has no signing certificate for VM archives: create or import one in Settings › Signing"
+            }
+            guard info.expiresAt <= now() else { return nil }
             return "Hangar's signing certificate expired on \(Self.day(info.expiresAt)): renew it in Settings › Signing"
+        case .developerID:
+            let wanted = "no Developer ID certificate" + (teamID.map { " for team \($0)" } ?? "")
+            guard let info else { return "\(wanted): import one in Settings › Signing" }
+            if let teamID, info.teamID != teamID {
+                return "\(wanted): the one in Settings › Signing is for team \(info.teamID ?? "unknown")"
+            }
+            guard info.expiresAt <= now() else { return nil }
+            return "Hangar's Developer ID certificate expired on \(Self.day(info.expiresAt)): import a new one in Settings › Signing"
         }
-        return nil
     }
 
-    /// The identity for a VM archive's assignment; nil when there is none or it has expired.
-    public nonisolated func jobIdentity() throws -> JobSigningIdentity? {
-        guard let info = try repository.info(), info.expiresAt > now() else { return nil }
+    /// The identity for a job to sign with; nil when there is none, it has expired or it is another team's.
+    public nonisolated func jobIdentity(teamID: String? = nil) throws -> JobSigningIdentity? {
+        guard let info = try repository.info(), info.expiresAt > now(), teamID == nil || info.teamID == teamID
+        else { return nil }
         return try repository.identity()
     }
 
@@ -86,6 +112,9 @@ public actor SigningIdentityService {
 
     /// Create or Renew: one `DEVELOPMENT` certificate through App Store Connect. The only path that creates one.
     public func create() async throws -> SigningCreateResponse {
+        guard kind == .development else {
+            throw APIError(code: "invalid_request", message: "Hangar does not create Developer ID certificates.")
+        }
         try begin()
         defer { busy = false }
         let started = now()
@@ -149,45 +178,86 @@ public actor SigningIdentityService {
     public func importIdentity(p12: Data, password: String) async throws -> SigningStatus {
         try begin()
         defer { busy = false }
-        if let existing = try repository.info() {
-            throw APIError(
-                code: "signing_identity_exists",
-                message: "Hangar already has a signing certificate (\(existing.name)). Remove it first to use another.")
-        }
+        try requireNoneStored()
         guard !p12.isEmpty, p12.count <= 64 * 1024 else {
             throw APIError(code: "invalid_identity", message: "Choose a .p12 file exported from Keychain Access.")
         }
         let identity: JobSigningIdentity
         let facts: CertificateFacts
         do {
-            let (repacked, certificate) = try await crypto.repack(p12: p12, password: password)
-            identity = repacked
+            let (workspace, certificate) = try await crypto.open(p12: p12, password: password)
+            defer { workspace.remove() }
             facts = try CertificateFacts(der: certificate)
+            try check(facts)
+            // Last, so nothing goes over the network for a certificate that is refused anyway.
+            let chain = kind == .developerID
+                ? try await issuerChain(of: certificate, in: workspace, password: password) : []
+            identity = try await crypto.makeP12(
+                workspace, certificate: certificate, friendlyName: facts.commonName, issuers: chain)
         } catch let error as SigningCryptoError {
             throw APIError(code: "invalid_identity", message: error.description)
-        }
-        guard SigningIdentityKind.development.includes(commonName: facts.commonName) else {
-            throw APIError(
-                code: "invalid_identity",
-                message: "“\(facts.commonName)” is not an Apple Development certificate. Distribution signing stays with App Store Connect.")
-        }
-        guard facts.notAfter > now() else {
-            throw APIError(code: "invalid_identity", message: "This certificate expired on \(Self.day(facts.notAfter)).")
         }
         try repository.save(
             identity,
             info: SigningIdentityInfo(
                 name: facts.commonName, teamID: facts.teamID, serialNumber: facts.serialNumber, expiresAt: facts.notAfter,
                 createdAt: now(), origin: .imported))
-        logger.notice("imported a development identity: \(facts.commonName)")
+        logger.notice("imported a \(kind.rawValue) identity: \(facts.commonName)")
         return try status()
+    }
+
+    /// 409 while an identity is stored; also asked before macOS prompts for a key that would then be refused.
+    nonisolated func requireNoneStored() throws {
+        guard let existing = try repository.info() else { return }
+        let what = kind == .developerID ? "Developer ID" : "signing"
+        throw APIError(
+            code: "signing_identity_exists",
+            message: "Hangar already has a \(what) certificate (\(existing.name)). Remove it first to use another.")
+    }
+
+    /// Whether this certificate can be this identity at all.
+    private func check(_ facts: CertificateFacts) throws {
+        guard kind.includes(commonName: facts.commonName) else {
+            throw APIError(code: "invalid_identity", message: Self.wrongKind(facts.commonName, for: kind))
+        }
+        guard facts.notAfter > now() else {
+            throw APIError(code: "invalid_identity", message: "This certificate expired on \(Self.day(facts.notAfter)).")
+        }
+        // Without it no export could be matched to the certificate.
+        if kind == .developerID, facts.teamID?.isEmpty ?? true {
+            throw APIError(code: "invalid_identity", message: "This certificate does not name its team, so Hangar cannot use it.")
+        }
+    }
+
+    /// Why a certificate cannot be the `kind` identity, and where it belongs when that is the other one.
+    private static func wrongKind(_ name: String, for kind: SigningIdentityKind) -> String {
+        switch kind {
+        case .development where SigningIdentityKind.developerID.includes(commonName: name):
+            "“\(name)” is a Developer ID certificate, and this one is for VM builds. Import it as the Developer ID certificate in Settings › Signing."
+        case .development:
+            "“\(name)” is not an Apple Development certificate. App Store signing stays with App Store Connect."
+        case .developerID where SigningIdentityKind.development.includes(commonName: name):
+            "“\(name)” is an Apple Development certificate, not a Developer ID one. Import it as the certificate for VM builds in Settings › Signing."
+        case .developerID:
+            "“\(name)” is not a Developer ID Application certificate."
+        }
+    }
+
+    private func issuerChain(of certificate: Data, in workspace: SigningWorkspace, password: String) async throws -> [Data] {
+        let chain = try await issuers(certificate, try await crypto.otherCertificates(in: workspace, password: password))
+        guard !chain.isEmpty else {
+            throw APIError(
+                code: "invalid_identity",
+                message: "Hangar could not find the Apple certificate that issued this one, and other Macs cannot sign without it. Check that the server's Mac is online, then try again.")
+        }
+        return chain
     }
 
     /// Deletes the stored copy. Revokes nothing: the certificate stays valid at Apple.
     public func remove() throws -> SigningStatus {
         try begin()
         defer { busy = false }
-        if try repository.remove() { logger.notice("removed the stored signing identity (not revoked)") }
+        if try repository.remove() { logger.notice("removed the stored \(kind.rawValue) identity (not revoked)") }
         return try status()
     }
 
