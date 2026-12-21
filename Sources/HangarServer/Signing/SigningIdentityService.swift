@@ -166,7 +166,7 @@ public actor SigningIdentityService {
         } catch let error as SigningCryptoError {
             throw APIError(code: "invalid_identity", message: error.description)
         }
-        guard facts.isDevelopment else {
+        guard SigningIdentityKind.development.includes(commonName: facts.commonName) else {
             throw APIError(
                 code: "invalid_identity",
                 message: "“\(facts.commonName)” is not an Apple Development certificate. Distribution signing stays with App Store Connect.")

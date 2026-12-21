@@ -33,14 +33,20 @@ struct ModelCodingTests {
         let report = MachineReport(
             macOSVersion: "27.0", xcodes: [], chip: "M4", performanceCores: 4, memoryGB: 16, freeDiskGB: 100,
             onACPower: true, tools: [:], canSignWithoutPrompt: true, runningJobIDs: [],
-            simulatorRuntimes: ["iOS 27.2", "visionOS 27.1"])
+            simulatorRuntimes: ["iOS 27.2", "visionOS 27.1"],
+            developerIDIdentities: [KeychainIdentity(
+                sha1: "AB12", name: "Developer ID Application: Acme Ltd (TEAM123456)", teamID: "TEAM123456",
+                expiresAt: Self.when)])
         let data = try JSONCoding.encoder.encode(report)
         #expect(try JSONCoding.decoder.decode(MachineReport.self, from: data) == report)
         var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         object.removeValue(forKey: "simulatorRuntimes")
+        object.removeValue(forKey: "developerIDIdentities")
         let old = try JSONCoding.decoder.decode(MachineReport.self, from: JSONSerialization.data(withJSONObject: object))
         #expect(old.simulatorRuntimes == [])
         #expect(old.capabilities == [])
+        // Unknown, not none: the scheduler still gives such a Mac Developer ID archives.
+        #expect(old.developerIDIdentities == nil)
         #expect(report.capabilities == [])
     }
 

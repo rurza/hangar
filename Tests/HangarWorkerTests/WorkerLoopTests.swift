@@ -546,8 +546,9 @@ private final class StubKeychain: KeychainIdentitySource, @unchecked Sendable {
     private var password: String?
     var lastPassword: String? { lock.withLock { password } }
 
-    func developmentIdentities(now: Date) throws -> [KeychainIdentity] {
-        [KeychainIdentity(sha1: "AB12", name: "Apple Development: Jane Doe (X)", teamID: "T", expiresAt: now.addingTimeInterval(86_400))]
+    func identities(_ kind: SigningIdentityKind, now: Date) throws -> [KeychainIdentity] {
+        guard kind == .development else { return [] }
+        return [KeychainIdentity(sha1: "AB12", name: "Apple Development: Jane Doe (X)", teamID: "T", expiresAt: now.addingTimeInterval(86_400))]
     }
 
     func exportP12(sha1: String, password: String) throws -> Data {

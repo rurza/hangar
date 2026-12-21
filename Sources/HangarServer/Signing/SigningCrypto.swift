@@ -226,9 +226,4 @@ struct CertificateFacts: Equatable, Sendable {
         teamID = subject.first { ($0[kSecPropertyKeyLabel as String] as? String) == (kSecOIDOrganizationalUnitName as String) }?[
             kSecPropertyKeyValue as String] as? String
     }
-
-    /// An Apple Development certificate, or one of its predecessors.
-    var isDevelopment: Bool {
-        ["Apple Development:", "iPhone Developer:", "Mac Developer:"].contains { commonName.hasPrefix($0) }
-    }
 }

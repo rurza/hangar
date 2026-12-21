@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 import Security
 
-/// An Apple Development identity (certificate and private key) found in this user's keychains. What it says about
-/// itself, never the key.
+/// A signing identity (certificate and private key) found in this user's keychains: Apple Development or Developer ID
+/// Application. What it says about itself, never the key.
 public struct KeychainIdentity: Codable, Equatable, Sendable {
     /// The certificate's SHA-1, upper-case hex: what `security find-identity` prints and what picks it for export.
     public var sha1: String
@@ -26,10 +26,13 @@ public struct KeychainIdentity: Codable, Equatable, Sendable {
 public struct ImportKeychainIdentityRequest: Codable, Equatable, Sendable {
     public var sha1: String
     public var machineID: UUID?
+    /// Which of the server's identities it becomes; absent (as an older client sends) means development.
+    public var kind: SigningIdentityKind?
 
-    public init(sha1: String, machineID: UUID? = nil) {
+    public init(sha1: String, machineID: UUID? = nil, kind: SigningIdentityKind? = nil) {
         self.sha1 = sha1
         self.machineID = machineID
+        self.kind = kind
     }
 }
 
@@ -54,11 +57,14 @@ public struct KeychainImport: Codable, Equatable, Sendable {
     public var message: String?
     /// The server's certificate once imported.
     public var status: SigningStatus?
+    /// Which of the server's identities it becomes; absent from an older server, which only knows development.
+    public var kind: SigningIdentityKind?
 
     public init(
         id: UUID, machineID: UUID, machineName: String, sha1: String, state: State, message: String? = nil,
-        status: SigningStatus? = nil
+        status: SigningStatus? = nil, kind: SigningIdentityKind? = nil
     ) {
+        self.kind = kind
         self.id = id
         self.machineID = machineID
         self.machineName = machineName
@@ -78,7 +84,7 @@ public enum KeychainIdentityError: Error, Equatable, CustomStringConvertible {
     public var description: String {
         switch self {
         case .notFound(let sha1):
-            "No Apple Development identity with SHA-1 \(sha1) is in this Mac’s keychain."
+            "No signing identity with SHA-1 \(sha1) is in this Mac’s keychain."
         case .exportRefused:
             "The keychain did not allow the export. Run it in a session on the Mac itself (not over SSH) and click "
                 + "Allow (or Always Allow) when macOS asks about the private key."
@@ -88,23 +94,27 @@ public enum KeychainIdentityError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// Where Apple Development identities are looked up and exported. The seam tests replace.
+/// Where signing identities are looked up and exported. The seam tests replace.
 public protocol KeychainIdentitySource: Sendable {
-    /// The unexpired Apple Development identities, newest expiry first, each once.
-    func developmentIdentities(now: Date) throws -> [KeychainIdentity]
+    /// The unexpired identities of `kind`, newest expiry first, each once.
+    func identities(_ kind: SigningIdentityKind, now: Date) throws -> [KeychainIdentity]
     /// The identity as a `.p12` under `password`. macOS asks the user to allow exporting the private key.
     func exportP12(sha1: String, password: String) throws -> Data
+}
+
+extension KeychainIdentitySource {
+    public func developmentIdentities(now: Date) throws -> [KeychainIdentity] { try identities(.development, now: now) }
 }
 
 /// The keychains in this user's search list (the login keychain), through the Security framework.
 public struct LoginKeychainIdentities: KeychainIdentitySource {
     public init() {}
 
-    public func developmentIdentities(now: Date = Date()) throws -> [KeychainIdentity] {
+    public func identities(_ kind: SigningIdentityKind, now: Date) throws -> [KeychainIdentity] {
         var seen = Set<String>()
         return try Self.allIdentities()
             .compactMap { identity -> KeychainIdentity? in
-                guard let info = Self.describe(identity), Self.isDevelopment(info.name), info.expiresAt > now,
+                guard let info = Self.describe(identity), kind.includes(commonName: info.name), info.expiresAt > now,
                     seen.insert(info.sha1).inserted
                 else { return nil }
                 return info
@@ -134,11 +144,6 @@ public struct LoginKeychainIdentities: KeychainIdentitySource {
         default:
             throw KeychainIdentityError.failed("export the identity", status)
         }
-    }
-
-    /// Apple Development certificates, and the "iPhone Developer" / "Mac Developer" names older ones carry.
-    static func isDevelopment(_ name: String) -> Bool {
-        ["Apple Development:", "iPhone Developer:", "Mac Developer:"].contains { name.hasPrefix($0) }
     }
 
     private static func allIdentities() throws -> [SecIdentity] {

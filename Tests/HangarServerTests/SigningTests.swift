@@ -661,8 +661,8 @@ final class FakeKeychain: KeychainIdentitySource, @unchecked Sendable {
         lock.withLock { identities.append((identity, p12, password)) }
     }
 
-    func developmentIdentities(now: Date) throws -> [KeychainIdentity] {
-        lock.withLock { identities.map(\.0).filter { $0.expiresAt > now } }
+    func identities(_ kind: SigningIdentityKind, now: Date) throws -> [KeychainIdentity] {
+        lock.withLock { identities.map(\.0).filter { $0.expiresAt > now && kind.includes(commonName: $0.name) } }
     }
 
     /// The stored `.p12` packed again under `password`, as `SecItemExport` packs it under the caller's.
