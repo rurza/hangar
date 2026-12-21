@@ -27,7 +27,8 @@ extension JobRunner {
             return try await export()
         case .identity(let identity):
             return try await ExportKeychain(
-                jobID: assignment.job.id, directory: layout.exportKeychainDirectory, runner: runner, log: log
+                jobID: assignment.job.id, directory: layout.exportKeychainDirectory, runner: runner,
+                list: KeychainSearchList(runner: runner, clock: clock), log: log
             ).with(identity) { certificate in
                 log("signing with Hangar's Developer ID certificate (\(certificate)); it leaves this Mac when the export ends")
                 return try await export()

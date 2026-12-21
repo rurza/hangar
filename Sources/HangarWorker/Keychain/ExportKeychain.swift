@@ -20,16 +20,18 @@ public struct ExportKeychain: Sendable {
     /// Only its file and password: it is never made the default or put first, as a VM job's is.
     private let keychain: JobKeychain
     private let runner: any ProcessRunner
+    private let list: KeychainSearchList
     private let log: @Sendable (String) -> Void
 
     /// `directory` is `WorkspaceLayout.exportKeychainDirectory`: made for the export, and removed with all in it.
     init(
-        jobID: UUID, directory: String, runner: any ProcessRunner,
+        jobID: UUID, directory: String, runner: any ProcessRunner, list: KeychainSearchList,
         password: SensitiveText = RandomPasswordGenerator().generate(), log: @escaping @Sendable (String) -> Void
     ) {
         self.directory = directory
         keychain = JobKeychain(path: directory + "/" + ExportKeychainName.make(jobID: jobID), password: password)
         self.runner = runner
+        self.list = list
         self.log = log
     }
 
@@ -52,7 +54,6 @@ public struct ExportKeychain: Sendable {
         do {
             try FileManager.default.createDirectory(
                 atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let list = KeychainSearchList(runner: runner)
             try await list.create(keychain)
             try await IdentityImport.run(
                 p12: identity.p12, password: identity.password, into: keychain, directory: directory, runner: runner)
@@ -83,7 +84,7 @@ public struct ExportKeychain: Sendable {
     }
 
     private func remove() async {
-        if let problem = await KeychainSearchList(runner: runner).delete(keychain.path) {
+        if let problem = await list.delete(keychain.path) {
             log("warning: could not remove the export's keychain cleanly: \(problem)")
         }
         do { try FileManager.default.removeItem(atPath: directory) } catch CocoaError.fileNoSuchFile {} catch {
@@ -95,7 +96,10 @@ public struct ExportKeychain: Sendable {
     /// Hangar's own, and only those in the job directories of this worker: another one on this Mac may be exporting.
     /// Before the first job, and before the job directories themselves are swept. Returns lines for the worker's log.
     public static func sweep(jobsDirectories: [String], runner: any ProcessRunner) async -> [String] {
-        let list = KeychainSearchList(runner: runner)
+        await sweep(jobsDirectories: jobsDirectories, list: KeychainSearchList(runner: runner))
+    }
+
+    static func sweep(jobsDirectories: [String], list: KeychainSearchList) async -> [String] {
         guard let listed = try? await list.paths() else { return [] }
         // As given, and as `security` prints them: /private/var/… for /var/….
         let roots = jobsDirectories.flatMap { directory in

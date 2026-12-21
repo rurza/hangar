@@ -1,3 +1,4 @@
+import Clocks
 import Foundation
 import HangarCore
 import Synchronization
@@ -117,5 +118,19 @@ final class FakeSecurity: ProcessRunner {
             default: return ok()
             }
         }
+    }
+}
+
+extension TestClock<Duration> {
+    /// Runs `body` while a second passes on the clock every millisecond.
+    func ticking<Value: Sendable>(_ body: () async -> Value) async -> Value {
+        let ticker = Task {
+            while !Task.isCancelled {
+                await advance(by: .seconds(1))
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        defer { ticker.cancel() }
+        return await body()
     }
 }

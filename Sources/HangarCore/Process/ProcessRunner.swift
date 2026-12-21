@@ -48,6 +48,21 @@ public protocol ProcessRunner: Sendable {
     func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome
 }
 
+extension ProcessRunner {
+    /// `command`'s outcome, or nil when it takes longer than `limit`: it is stopped then.
+    public func run(_ command: ProcessCommand, limit: Duration, clock: any Clock<Duration>) async throws -> ProcessOutcome? {
+        try await withThrowingTaskGroup(of: ProcessOutcome?.self) { group in
+            group.addTask { try await run(command, onLine: { _ in }) }
+            group.addTask {
+                try await clock.sleep(for: limit)
+                return nil
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
+        }
+    }
+}
+
 /// Process groups whose leader exited while other processes of them still ran: what a job's scripts left behind.
 /// `Process` starts every child in a process group of its own, so a group is the child and what it started.
 public final class ProcessGroups: Sendable, Equatable {

@@ -45,14 +45,7 @@ import Testing
 
         func export(cancelled: @escaping @Sendable () -> Bool = { false }) async -> JobResult {
             // For what waits on the clock: the retries and the watch for a cancelled job.
-            let ticker = Task {
-                while !Task.isCancelled {
-                    await clock.advance(by: .seconds(1))
-                    try? await Task.sleep(for: .milliseconds(1))
-                }
-            }
-            defer { ticker.cancel() }
-            return await jobRunner.runHostExport(assignment, guestLogAbridged: false, cancelled: cancelled)
+            await clock.ticking { await jobRunner.runHostExport(assignment, guestLogAbridged: false, cancelled: cancelled) }
         }
 
         var exportCommand: ProcessCommand? { security.commands.first { $0.arguments.contains("-exportArchive") } }

@@ -204,17 +204,7 @@ public struct Doctor: Sendable {
     /// `command`'s outcome, nil when it cannot run or takes longer than `signTimeout` (a locked keychain or a
     /// stuck preferences daemon must not stall every report).
     private func bounded(_ command: ProcessCommand) async -> ProcessOutcome? {
-        let runner = runner, clock = clock, timeout = signTimeout
-        return await withTaskGroup(of: ProcessOutcome?.self) { group in
-            group.addTask { try? await runner.run(command, onLine: { _ in }) }
-            group.addTask {
-                try? await clock.sleep(for: timeout)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
+        try? await runner.run(command, limit: signTimeout, clock: clock)
     }
 }
 

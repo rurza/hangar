@@ -1,3 +1,4 @@
+import Clocks
 import Foundation
 import HangarCore
 import Synchronization
@@ -16,7 +17,11 @@ import Testing
         let jobs = TestScratch.directory("jobs").path
         let security = FakeSecurity()
         let log = LineSink()
+        let clock = TestClock()
+        /// Of its own: the user's list, which all exports share, may hang in one of these tests.
+        let turns = KeychainSearchList.Turns()
 
+        var list: KeychainSearchList { KeychainSearchList(runner: security, clock: clock, turns: turns) }
         var name: String { "hangar-export-\(jobID.uuidString).keychain-db" }
         var path: String { directory(jobID) + "/" + name }
         /// Whether anything of the certificate is still on disk.
@@ -27,8 +32,8 @@ import Testing
         func keychain(_ other: UUID? = nil) -> ExportKeychain {
             let id = other ?? jobID
             return ExportKeychain(
-                jobID: id, directory: directory(id), runner: security, password: SensitiveText("keychain-password"),
-                log: log.append)
+                jobID: id, directory: directory(id), runner: security, list: list,
+                password: SensitiveText("keychain-password"), log: log.append)
         }
     }
 
@@ -161,6 +166,41 @@ import Testing
         ])
     }
 
+    /// `security` may hang in the middle of the user's list. It is not waited for without end, but not killed either,
+    /// and until it is done nothing else changes the list.
+    @Test func aChangeThatHangsIsLeftToFinish() async {
+        let fixture = Fixture()
+        let (hung, goOn) = AsyncStream.makeStream(of: Void.self)
+        fixture.security.state.withLock { $0.whileChanging = { for await _ in hung {} } }
+        await fixture.clock.ticking {
+            await #expect(throws: ExportKeychain.Failure(reason: "security list-keychains did not answer within 30 seconds")) {
+                try await fixture.keychain().with(Self.identity) { _ in Issue.record("exported") }
+            }
+        }
+        #expect(!fixture.isLeftOver)
+
+        let before = fixture.security.commands.count
+        await #expect(throws: ExportKeychain.Failure(reason: KeychainSearchList.Problem.changing.description)) {
+            try await fixture.keychain(UUID()).with(Self.identity) { _ in Issue.record("exported") }
+        }
+        #expect(fixture.security.commands.count == before)
+
+        goOn.finish()
+        while await fixture.turns.isChanging { await Task.yield() }
+        #expect(fixture.security.searchList == Self.users + [fixture.path])
+        _ = await ExportKeychain.sweep(jobsDirectories: [fixture.jobs], list: fixture.list)
+        #expect(fixture.security.searchList == Self.users)
+    }
+
+    /// The sweep runs before the worker's first heartbeat.
+    @Test func aKeychainServiceThatHangsDoesNotKeepTheWorkerFromStarting() async {
+        let clock = TestClock()
+        let runner = RecordingProcessRunner()
+        runner.scriptHang { $0.executable == "/usr/bin/security" }
+        let list = KeychainSearchList(runner: runner, clock: clock, turns: KeychainSearchList.Turns())
+        await clock.ticking { _ = await ExportKeychain.sweep(jobsDirectories: ["/w/jobs"], list: list) }
+    }
+
     /// A VM Mac with two slots: each export adds its keychain to the list the other one is changing.
     @Test func twoExportsAtOnceKeepEachOthersCertificate() async throws {
         let fixture = Fixture()
@@ -195,14 +235,14 @@ import Testing
         ]
         fixture.security.state.withLock { $0.searchList = [others[0], fixture.path] + Self.users + [gone, others[1]] }
 
-        let lines = await ExportKeychain.sweep(jobsDirectories: [fixture.jobs], runner: fixture.security)
+        let lines = await ExportKeychain.sweep(jobsDirectories: [fixture.jobs], list: fixture.list)
 
         #expect(fixture.security.searchList == [others[0]] + Self.users + [others[1]])
         #expect(!FileManager.default.fileExists(atPath: fixture.path))
         #expect(lines.count == 2)
 
         let before = fixture.security.commands.count
-        #expect(await ExportKeychain.sweep(jobsDirectories: [fixture.jobs], runner: fixture.security).isEmpty)
+        #expect(await ExportKeychain.sweep(jobsDirectories: [fixture.jobs], list: fixture.list).isEmpty)
         #expect(fixture.security.asked.dropFirst(before) == ["list-keychains -d user"])
     }
 }
