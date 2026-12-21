@@ -24,9 +24,12 @@ import Testing
         #expect(try Self.answer(404, Data("<html>".utf8)) == .unsupported)
         // Taking these for an older server would export without the certificate and fail with Xcode's words instead.
         for (status, code) in [(409, "job_state_conflict"), (404, "job_not_found"), (500, "internal_error")] {
-            #expect(throws: ServerConnectionError.status(status, method: "POST", path: "jobs/J/developer-id")) {
+            #expect(throws: ServerConnectionError.refused(status, APIError(code: code, message: "why"))) {
                 try Self.answer(status, try Self.refusal(code))
             }
+        }
+        #expect(throws: ServerConnectionError.status(502, method: "POST", path: "jobs/J/developer-id")) {
+            try Self.answer(502, Data("<html>".utf8))
         }
     }
 }

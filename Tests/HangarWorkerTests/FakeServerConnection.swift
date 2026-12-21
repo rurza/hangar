@@ -131,7 +131,7 @@ final class FakeServerConnection: ServerConnection {
         }
     }
 
-    func setDeveloperIDAnswers(_ answers: Result<DeveloperIDAnswer, any Error>...) {
+    func setDeveloperIDAnswers(_ answers: [Result<DeveloperIDAnswer, any Error>]) {
         state.withLock { $0.developerIDAnswers = answers }
     }
 

@@ -45,21 +45,27 @@ public protocol JobTokenIssuing: Sendable {
 }
 
 public enum ServerConnectionError: Error, Equatable, CustomStringConvertible {
-    /// The response body is never kept: the server's errors may echo what the worker sent.
+    /// The response body is not kept: the server's errors may echo what the worker sent.
     case status(Int, method: String, path: String)
+    /// The server's own words, for a request that held nothing secret (`developerID`).
+    case refused(Int, APIError)
     case notHTTP(path: String)
 
     public var description: String {
         switch self {
         case .status(let status, let method, let path): "\(method) \(path) answered HTTP \(status)"
+        case .refused(let status, let error): "the server answered HTTP \(status): \(error.message)"
         case .notHTTP(let path): "\(path) did not answer with an HTTP response"
         }
     }
 
     /// The server could not be reached, or failed (5xx): worth trying again shortly.
     public static func isTransient(_ error: any Error) -> Bool {
-        if case .status(let status, _, _) = error as? ServerConnectionError { return status >= 500 }
-        return (error as NSError).domain == NSURLErrorDomain
+        switch error as? ServerConnectionError {
+        case .status(let status, _, _), .refused(let status, _): status >= 500
+        case .notHTTP: false
+        case nil: (error as NSError).domain == NSURLErrorDomain
+        }
     }
 
     /// A few words for a log line or a failure reason: "Could not connect to the server.", not the URL error's dump.
@@ -148,7 +154,8 @@ public struct HTTPServerConnection: ServerConnection, JobTokenIssuing {
         case (409, "developer_id_unavailable"): return .unavailable(refusal?.message ?? "no Developer ID certificate")
         // No such route.
         case (404, "not_found"), (404, nil): return .unsupported
-        default: throw ServerConnectionError.status(status, method: "POST", path: path)
+        default:
+            throw refusal.map { ServerConnectionError.refused(status, $0) } ?? .status(status, method: "POST", path: path)
         }
     }
 

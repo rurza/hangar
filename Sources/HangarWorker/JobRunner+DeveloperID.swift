@@ -55,7 +55,9 @@ extension JobRunner {
         return nonEmpty((info?["ApplicationProperties"] as? [String: Any])?["Team"] as? String)
     }
 
-    /// Asks again while the server cannot be reached, as long as an upload does: the app is already built.
+    /// Asks again while the server cannot be reached, or does not know that this export runs, as long as an upload
+    /// does: the app is already built. It lends only to an export that runs, and steps are reported at best effort, so
+    /// each time it is told first.
     private func askForDeveloperID(jobID: UUID, log: @escaping @Sendable (String) -> Void) async throws -> DeveloperIDAnswer {
         var delays = Self.uploadRetryDelays[...]
         while true {
@@ -64,12 +66,14 @@ extension JobRunner {
             } catch {
                 try Task.checkCancellation()
                 let problem = "could not ask Hangar for its Developer ID certificate: \(ServerConnectionError.brief(error))"
-                guard ServerConnectionError.isTransient(error), let delay = delays.popFirst() else {
+                let isUntold = if case .refused(_, let refusal) = error as? ServerConnectionError {
+                    refusal.code == "job_state_conflict"
+                } else { false }
+                guard isUntold || ServerConnectionError.isTransient(error), let delay = delays.popFirst() else {
                     throw DeveloperIDProblem(description: problem)
                 }
                 log("\(problem); trying again in \(delay)")
                 try await clock.sleep(for: delay)
-                // It lends only to an export it knows is running, and may have missed that report too.
                 try? await connection.step(jobID: jobID, StepUpdate(name: StepName.export, status: .running, at: Date()))
             }
         }

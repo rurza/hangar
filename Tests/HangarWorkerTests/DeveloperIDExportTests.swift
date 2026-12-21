@@ -60,7 +60,7 @@ import Testing
 
     @Test func aMacWithoutItsOwnBorrowsHangarsForTheExport() async throws {
         let fixture = try Fixture()
-        fixture.connection.setDeveloperIDAnswers(.success(.identity(Self.lent)))
+        fixture.connection.setDeveloperIDAnswers([.success(.identity(Self.lent))])
 
         let result = await fixture.export()
 
@@ -115,15 +115,22 @@ import Testing
         #expect(!fixture.security.commands.contains { $0.standardInput != nil })
     }
 
+    /// What the server answers while it does not know that the export runs.
+    private static let notExporting = Result<DeveloperIDAnswer, any Error>.failure(
+        ServerConnectionError.refused(409, APIError(code: "job_state_conflict", message: "Job J is not exporting.")))
+
+    /// The last one: a job the server has ended itself never exports, however often it is told.
     @Test(arguments: [
-        (.success(.unavailable("no Developer ID certificate for team TEAM123: import one in Settings › Signing")),
+        ([.success(.unavailable("no Developer ID certificate for team TEAM123: import one in Settings › Signing"))],
             "export: no Developer ID certificate for team TEAM123: import one in Settings › Signing"),
-        (.failure(.status(409, method: "POST", path: "jobs/J/developer-id")),
-            "export: could not ask Hangar for its Developer ID certificate: POST jobs/J/developer-id answered HTTP 409"),
-    ] as [(Result<DeveloperIDAnswer, ServerConnectionError>, String)])
-    func withoutACertificateNothingIsExported(answer: Result<DeveloperIDAnswer, ServerConnectionError>, reason: String) async throws {
+        ([.failure(ServerConnectionError.refused(403, APIError(code: "job_token_scope", message: "Not with a job token.")))],
+            "export: could not ask Hangar for its Developer ID certificate: the server answered HTTP 403: Not with a job token."),
+        (Array(repeating: notExporting, count: 7),
+            "export: could not ask Hangar for its Developer ID certificate: the server answered HTTP 409: Job J is not exporting."),
+    ] as [([Result<DeveloperIDAnswer, any Error>], String)])
+    func withoutACertificateNothingIsExported(answers: [Result<DeveloperIDAnswer, any Error>], reason: String) async throws {
         let fixture = try Fixture()
-        fixture.connection.setDeveloperIDAnswers(answer.mapError { $0 })
+        fixture.connection.setDeveloperIDAnswers(answers)
 
         let result = await fixture.export()
 
@@ -131,25 +138,28 @@ import Testing
         #expect(fixture.exportCommand == nil)
     }
 
-    /// The app is built by now: a server that restarts does not cost it. The server may have missed the report that
-    /// the export runs as well, and lends only to one that does.
-    @Test func aServerThatRestartsIsAskedAgain() async throws {
+    /// The app is built by now: a server that restarts does not cost it, nor does a lost report that the export runs,
+    /// which the server wants to have before it lends the certificate.
+    @Test(arguments: [
+        [.failure(URLError(.cannotConnectToHost)), .failure(ServerConnectionError.status(503, method: "POST", path: "p"))],
+        [notExporting],
+    ] as [[Result<DeveloperIDAnswer, any Error>]])
+    func theServerIsToldAndAskedAgain(failures: [Result<DeveloperIDAnswer, any Error>]) async throws {
         let fixture = try Fixture()
-        fixture.connection.setDeveloperIDAnswers(
-            .failure(URLError(.cannotConnectToHost)), .failure(ServerConnectionError.status(503, method: "POST", path: "p")),
-            .success(.identity(Self.lent)))
+        fixture.connection.setDeveloperIDAnswers(failures + [.success(.identity(Self.lent))])
 
         let result = await fixture.export()
 
         #expect(result.status == .succeeded, "\(result)")
         #expect(fixture.security.listAtExport.first?.count == Self.users.count + 1)
-        #expect(fixture.connection.steps.filter { $0.name == "export" }.map(\.status) == [.running, .running, .running, .succeeded])
+        #expect(fixture.connection.steps.filter { $0.name == "export" }.map(\.status)
+            == [.running] + failures.map { _ in .running } + [.succeeded])
     }
 
     /// Cancelled, stopped with the worker or past its timeout: all of them end the step this way.
     @Test func aStoppedJobReturnsTheCertificate() async throws {
         let fixture = try Fixture()
-        fixture.connection.setDeveloperIDAnswers(.success(.identity(Self.lent)))
+        fixture.connection.setDeveloperIDAnswers([.success(.identity(Self.lent))])
         fixture.security.recording.scriptHang { $0.arguments.contains("-exportArchive") }
 
         let result = await fixture.export(cancelled: { [security = fixture.security] in !security.listAtExport.isEmpty })
