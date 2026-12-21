@@ -35,8 +35,11 @@ its role. TestFlight and App Store exports are not affected; those stay cloud-ma
    without asking. The keychain has a random password that exists only in the worker's memory. It is added
    at the end of the user's search list, because Xcode looks nowhere else, and the default keychain is
    never changed.
-6. **Nothing is left behind.** The keychain goes when the export ends, however it ends. A worker that was
-   killed in the middle removes it at its next start.
+6. **Nothing is left behind, and the user's list survives.** The keychain goes when the export ends, however it
+   ends. A worker that was killed in the middle removes it at its next start. `security` empties the user's list
+   before it writes the new one, so a change once begun is never stopped, not by a cancelled job and not by a time
+   limit. One that hangs for 30 seconds is no longer waited for, and nothing else changes the list until it ends.
+   Exports that need Hangar's certificate fail meanwhile, with that reason.
 7. **A Mac that could not sign is not given the build.** The scheduler and the deploy check say that there is
    no Developer ID certificate, before anything is compiled and before a build number is spent.
 8. **The certificate that issued it travels with it.** A fresh Mac may not have Apple's intermediate
