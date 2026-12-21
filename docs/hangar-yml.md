@@ -70,10 +70,21 @@ An action archives a scheme or runs its tests, like Xcode Cloud's Archive and Te
 | --- | --- | --- | --- |
 | `scheme` | required | required | Xcode scheme name. |
 | `platform` | required | required | `ios`, `macos`, `visionos`, `tvos`, `watchos`. |
-| `export` | required | not allowed | `app-store-connect`, `developer-id`. |
+| `export` | required | not allowed | `app-store-connect`, `developer-id` (see [Developer ID signing](#developer-id-signing)). |
 | `notarize` | optional, `developer-id` only | not allowed | `true` (the default) or `false`. See [Notarization](#notarization). |
 | `destination` | not allowed | optional | A simulator name, or `recommended` (the default). Not allowed on a macOS test. |
 | `test-plan` | not allowed | optional | Test plan passed to `xcodebuild -testPlan`; default: the scheme's. |
+
+#### Developer ID signing
+
+A `developer-id` archive is exported with a Developer ID Application certificate. An App Store Connect key cannot use the one Apple manages in the cloud, so Hangar needs yours:
+
+- Import it once in **Settings › Signing**, or with `hangar signing developer-id import`. Every Mac in Hangar can then export the app.
+- A Mac with its own valid certificate for the workflow's `team:` uses that one. Any other gets the imported one when its export starts, in a temporary keychain that is deleted when the export ends. The `export` step's log says which certificate signs.
+- With neither, the deploy check says "no Developer ID certificate: import one in Settings › Signing". A build deployed anyway waits in the queue with the same note, before anything is compiled.
+- When the server's App Store Connect key is not a team key, the Apple account in the Mac's Xcode signs instead.
+
+An app whose entitlements need a Developer ID provisioning profile (iCloud, push, app groups) also needs that profile installed on the Mac that exports it. Hangar does not create one.
 
 #### Notarization
 

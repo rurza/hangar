@@ -83,8 +83,8 @@ The installer overwrites the plist, so keep such changes in mind when upgrading.
 ## Data directory
 
 ```
-hangar.sqlite          apps, builds, jobs, machines, encrypted variables
-master.key             the key that encrypts variables in hangar.sqlite
+hangar.sqlite          apps, builds, jobs, machines, encrypted variables and signing certificates
+master.key             the key that encrypts them in hangar.sqlite
 jobs/<jobID>/          log.jsonl and artifacts/ of each job
 ```
 
@@ -92,7 +92,7 @@ Build logs and artifacts are kept for each app's last 5 builds (`--keep-builds-p
 
 ## Backups
 
-Back up `hangar.sqlite` and `master.key` together. The database is useless without the key: secrets cannot be decrypted. The database runs in WAL mode, so copy it with `sqlite3 hangar.sqlite ".backup <target>"` while the server runs, or stop the agent first. `jobs/` is disposable.
+Back up `hangar.sqlite` and `master.key` together. The database is useless without the key: secrets cannot be decrypted. Together they hold the private keys of the certificates in Settings › Signing, your Developer ID one included, so keep the backup where you would keep those. The database runs in WAL mode, so copy it with `sqlite3 hangar.sqlite ".backup <target>"` while the server runs, or stop the agent first. `jobs/` is disposable.
 
 ## Master key rotation
 

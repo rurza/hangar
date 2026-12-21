@@ -53,7 +53,7 @@ Read (any scope):
 
 | Tool | What it does |
 | --- | --- |
-| `server_status` | Server version, the token's name and scope, whether App Store Connect and GitHub are set up, the signing certificate's state (read only: no tool can create, renew, import or remove it), Macs online. |
+| `server_status` | Server version, the token's name and scope, whether App Store Connect and GitHub are set up, the state of the signing certificate for VM builds and of the Developer ID one (read only: no tool can create, renew, import or remove them), Macs online. |
 | `list_apps` | Apps in Hangar: slug, name, repository, App Store Connect ID. |
 | `list_repositories` | Repositories the server's GitHub token can see; `query` filters. |
 | `inspect_repo` | The apps a repository builds (bundle IDs, platforms, schemes), their App Store Connect match and what the owner enters in Apps › Add App for each. Agents cannot add apps. |

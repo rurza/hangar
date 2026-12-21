@@ -12,7 +12,7 @@ Xcode Cloud is convenient until you hit its compute-hour limits, wait in its que
 
 - **Bring your existing setup.** `ci_post_clone.sh`, `ci_pre_xcodebuild.sh` and `ci_post_xcodebuild.sh` run unchanged, with the `CI_*` variables they expect, plus `CI_HANGAR=TRUE` so a script can tell the two apart.
 - **Clean builds, isolated from your files.** Every job gets its own VM, cloned from an image that holds only macOS and Xcode. It boots in seconds, can't reach your Mac or your network, and is deleted when the job ends. A job that needs Homebrew installs it, just as it would on Xcode Cloud.
-- **Ship straight to testers.** TestFlight uploads, with processing tracked, testers added to groups, "What to Test" notes and beta review submission. Developer ID exports for apps outside the App Store.
+- **Ship straight to testers.** TestFlight uploads, with processing tracked, testers added to groups, "What to Test" notes and beta review submission. Developer ID exports for apps outside the App Store: import your certificate once, and every Mac can sign with it.
 - **Build numbers that never collide.** The next number is one higher than anything Hangar, App Store Connect or Xcode Cloud knows about, so you can run both side by side.
 - **Built for agents too.** A scoped `hangar mcp` server lets AI agents deploy, read logs and check builds without ever seeing a secret.
 
@@ -49,7 +49,7 @@ You need macOS 15 or later, Xcode, and Tailscale on every Mac. Apple silicon is 
    scripts/server/install-server.sh --bin-dir ~/.local/bin
    ```
 
-2. **Open the web UI** at `http://<server>:8787` and follow the setup page. It asks for an App Store Connect team key and a GitHub token; then create the signing certificate VMs use in **Settings › Signing**, or take one from a keychain (`hangar signing import --keychain`).
+2. **Open the web UI** at `http://<server>:8787` and follow the setup page. It asks for an App Store Connect team key and a GitHub token; then create the signing certificate VMs use in **Settings › Signing**, or take one from a keychain (`hangar signing import --keychain`). Import your Developer ID certificate there too if you share Mac apps outside the App Store.
 
 3. **Add a Mac.** In **Machines › Add Mac**, run the command shown on the build Mac and type the pairing code:
 
