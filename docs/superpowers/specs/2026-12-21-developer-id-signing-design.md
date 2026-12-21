@@ -42,8 +42,11 @@ its role. TestFlight and App Store exports are not affected; those stay cloud-ma
 8. **The certificate that issued it travels with it.** A fresh Mac may not have Apple's intermediate
    certificate, and signing fails without it. The server finds it when the certificate is imported and refuses
    an import it cannot complete.
-9. **Only the owner can import or remove it.** No API token can, so neither can an agent. Hangar never creates or revokes
-   a Developer ID certificate: Apple allows few of them, and revoking one breaks apps already shipped.
+9. **Only the owner can import or remove it**: from one of their devices, or with an API token of the `owner`
+   scope, which only `hangar-server token create` on the server's Mac makes. A `read`, `deploy` or `configure`
+   token cannot. Neither can an agent: `hangar mcp` and the server's MCP address refuse an `owner` token. Hangar
+   never creates or revokes a Developer ID certificate: Apple allows few of them, and revoking one breaks apps
+   already shipped.
 
 ## What remains exposed
 

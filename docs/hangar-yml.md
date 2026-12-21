@@ -81,7 +81,7 @@ A `developer-id` archive is exported with a Developer ID Application certificate
 
 - Import it once in **Settings › Signing**, or with `hangar signing developer-id import`. Every Mac in Hangar can then export the app.
 - A Mac with its own valid certificate for the app's team uses that one. That is the workflow's `team:`, or the team that signed the archive when the workflow names none. Any other gets the imported one when its export starts, in a temporary keychain that is deleted when the export ends. The `export` step's log says which certificate signs.
-- With neither, the deploy check says "no Developer ID certificate: import one in Settings › Signing". A build deployed anyway waits in the queue with the same note, before anything is compiled.
+- With neither, the deploy check says "no Developer ID certificate for team TEAM123456: import one in Settings › Signing" (without the team when the workflow names none). A build deployed anyway waits in the queue with the same note, before anything is compiled.
 - A certificate that fastlane `match` installs in `ci_post_clone.sh` has to be imported into Hangar as well. Hangar chooses the Mac before that script runs, and on a VM Mac the script runs in the VM and the export outside it.
 - When the server's App Store Connect key is not a team key, the Apple account in the Mac's Xcode signs instead.
 

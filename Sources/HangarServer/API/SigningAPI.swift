@@ -4,8 +4,8 @@ import Hummingbird
 
 /// Settings › Signing: the server's Apple Development identity (`signing`) and the owner's Developer ID one
 /// (`signing/developer-id`). `GET` shows what an identity says about itself, never the `.p12` or its password.
-/// Creating, importing and removing take the owner (the web UI or the CLI): no API token may (`APITokenPolicy` has no
-/// scope for them), so neither may an agent through `hangar mcp`.
+/// Creating, importing and removing take the owner (the web UI or the CLI), or an API token of the `owner` scope:
+/// `APITokenPolicy` has no narrower one for them, and MCP refuses an owner's, so no agent may.
 extension HangarServerApp {
     func addSigningRoutes(to api: APIGroup) {
         api.get("signing") { _, _ in
