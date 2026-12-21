@@ -198,10 +198,11 @@ For each action:
   `.p12` and its password are stored as Hangar secrets. For each job the worker
   imports them into a **temporary keychain** that exists only for that job and
   is deleted afterwards. Any worker can then sign Developer ID builds, and
-  nothing stays on disk. Users who already use `match` can call it from
-  `ci_post_clone.sh` instead. Hangar does not depend on fastlane or Ruby.
+  nothing stays on disk. Hangar does not depend on fastlane or Ruby.
   *(Built 2026-12-21, with the certificate handed out per export rather than
-  per job: 2026-12-21-developer-id-signing-design.md.)*
+  per job: 2026-12-21-developer-id-signing-design.md. Calling `match` from
+  `ci_post_clone.sh` does not replace it: that certificate has to be imported
+  into Hangar as well.)*
 - Notarization uses `notarytool` with the same API key.
 
 ### Environment variables and secrets (like Xcode Cloud)

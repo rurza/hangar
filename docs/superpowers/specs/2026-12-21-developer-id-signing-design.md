@@ -22,7 +22,8 @@ its role. TestFlight and App Store exports are not affected; those stay cloud-ma
    certificate and no Mac to clean up when one is retired.
 2. **Not `match` itself.** It needs Ruby, a repository or bucket and one more password, and it installs the
    certificate permanently on every Mac. Hangar already has a server with sealed secrets. An app that uses
-   `match` can still call it from `ci_post_clone.sh`.
+   `match` needs its certificate imported into Hangar once, too: a Mac is chosen before `ci_post_clone.sh` runs
+   (decision 7), and on a VM Mac that script runs in the VM and the export outside it.
 3. **A Mac's own certificate wins.** When the worker's keychain has a valid Developer ID certificate of the
    right team, the export uses it as before and the server's key never leaves the server.
 4. **Asked for at the export, not sent with the job.** The worker asks when the export starts, after the
