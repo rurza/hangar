@@ -114,6 +114,19 @@ import Testing
         #expect(!fixture.security.commands.contains { $0.standardInput != nil })
     }
 
+    /// `security` may hang on one of the user's keychains only, and an export on a VM Mac's host has no job timeout.
+    @Test func aMacThatCannotSayWhatItHasInTimeBorrowsHangars() async throws {
+        let fixture = try Fixture()
+        fixture.connection.setDeveloperIDAnswers([.success(.identity(Self.lent))])
+        fixture.security.state.withLock { $0.hangs = "find-identity -v -p codesigning login.keychain-db" }
+
+        let result = await fixture.export()
+
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(fixture.connection.developerIDRequests == ["TEAM123"])
+        #expect(fixture.security.listAtExport.first?.count == Self.users.count + 1)
+    }
+
     /// What the server answers while it does not know that the export runs.
     private static let notExporting = Result<DeveloperIDAnswer, any Error>.failure(
         ServerConnectionError.refused(409, APIError(code: "job_state_conflict", message: "Job J is not exporting.")))

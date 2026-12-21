@@ -28,7 +28,7 @@ extension JobRunner {
         case .identity(let identity):
             return try await ExportKeychain(
                 jobID: assignment.job.id, directory: layout.exportKeychainDirectory, runner: runner,
-                list: KeychainSearchList(runner: runner, clock: clock), log: log
+                list: KeychainSearchList(runner: runner, clock: clock), clock: clock, log: log
             ).with(identity, teamID: team) { certificate in
                 log("signing with Hangar's Developer ID certificate (\(certificate)); it leaves this Mac when the export ends")
                 return try await export()
@@ -36,12 +36,13 @@ extension JobRunner {
         }
     }
 
-    /// The first valid Developer ID Application identity of `team` (nil: of any) in this Mac's own keychains.
+    /// The first valid Developer ID Application identity of `team` (nil: of any) in this Mac's own keychains. None
+    /// when `security` does not say in time: Hangar's may still do.
     private func ownDeveloperID(team: String?) async -> CodeSigningIdentity? {
-        await CodeSigningIdentity.own { [runner] arguments in
+        await CodeSigningIdentity.own { [runner, clock] arguments in
             try? await runner.run(
                 ProcessCommand(executable: "/usr/bin/security", arguments: arguments, environment: JobKeychain.environment),
-                onLine: { _ in })
+                limit: KeychainSearchList.limit, clock: clock)
         }
         .first { identity in
             SigningIdentityKind.developerID.includes(commonName: identity.name) && identity.isFor(team: team)

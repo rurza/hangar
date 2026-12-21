@@ -17,23 +17,29 @@ struct KeychainSearchList: Sendable {
     enum Problem: Error, Equatable, CustomStringConvertible {
         case unreadable
         case lostEntries
-        /// This `security` command took longer than `limit`.
+        /// This command (`security list-keychains`) took longer than `limit`.
         case hung(String)
         /// One that hung is still at it.
         case changing
+
+        /// Names the tool and what it was to do, and nothing else it was given: a password may be in there.
+        init(hung command: ProcessCommand) {
+            let words = command.arguments.first == "-i" ? command.standardInput?.value : command.arguments.first
+            self = .hung("\((command.executable as NSString).lastPathComponent) \((words ?? "").prefix { $0 != " " })")
+        }
 
         var description: String {
             switch self {
             case .unreadable: "the list of this user's keychains could not be read, so it was not changed"
             case .lostEntries: "the list of this user's keychains lost entries when it was changed, so it was put back"
-            case .hung(let command): "security \(command) did not answer within \(limit.components.seconds) seconds"
+            case .hung(let command): "\(command) did not answer within \(limit.components.seconds) seconds"
             case .changing: "an earlier change of this user's list of keychains has not finished, so it was not changed again"
             }
         }
     }
 
     /// How long one `security` may take, which answers at once when all is well.
-    private static let limit = Duration.seconds(30)
+    static let limit = Duration.seconds(30)
 
     private let runner: any ProcessRunner
     private let clock: any Clock<Duration>
@@ -54,7 +60,7 @@ struct KeychainSearchList: Sendable {
             executable: "/usr/bin/security", arguments: ["list-keychains", "-d", "user"], environment: JobKeychain.environment,
             discardsStandardError: true)
         guard let outcome = try await runner.run(command, limit: Self.limit, clock: clock) else {
-            throw Problem.hung("list-keychains")
+            throw Problem(hung: command)
         }
         let paths = JobKeychain.paths(in: outcome.output)
         let lines = outcome.output.split(separator: "\n").filter { !$0.allSatisfy(\.isWhitespace) }
@@ -163,7 +169,7 @@ struct KeychainSearchList: Sendable {
         }
         defer { timer.cancel() }
         for await result in answers { return try result.get() }
-        throw Problem.hung(command.arguments.first == "-i" ? "create-keychain" : command.arguments[0])
+        throw Problem(hung: command)
     }
 
     /// `change` for `JobKeychain`, which runs its own commands.

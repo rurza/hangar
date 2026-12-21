@@ -24,6 +24,8 @@ final class FakeSecurity: ProcessRunner {
         var whileChanging: (@Sendable () async -> Void)?
         /// The next command that starts like this (`asked`) fails and leaves the list empty.
         var emptiesList: String?
+        /// Every command that starts like this (`asked`) never answers, and ends only when it is stopped.
+        var hangs: String?
         var commands: [ProcessCommand] = []
         /// The search list whenever an export ran.
         var listAtExport: [[String]] = []
@@ -62,6 +64,9 @@ final class FakeSecurity: ProcessRunner {
                     atPath: command.arguments[index + 1] + "/Demo.app", withIntermediateDirectories: true)
             }
             return try await recording.run(command, onLine: onLine)
+        }
+        if let hangs = state.withLock({ $0.hangs }), Self.line(command).hasPrefix(hangs) {
+            while true { try await Task.sleep(for: .seconds(3600)) }
         }
         if let refused = empty(for: command) { return refused }
         if command.arguments.contains("-s") || command.arguments.first == "delete-keychain",

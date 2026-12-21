@@ -19,18 +19,19 @@ public struct ExportKeychain: Sendable {
     private let directory: String
     /// Only its file and password: it is never made the default or put first, as a VM job's is.
     private let keychain: JobKeychain
-    private let runner: any ProcessRunner
+    /// For what does not write the user's search list; the rest is up to `list`.
+    private let runner: Limited
     private let list: KeychainSearchList
     private let log: @Sendable (String) -> Void
 
     /// `directory` is `WorkspaceLayout.exportKeychainDirectory`: made for the export, and removed with all in it.
     init(
-        jobID: UUID, directory: String, runner: any ProcessRunner, list: KeychainSearchList,
+        jobID: UUID, directory: String, runner: any ProcessRunner, list: KeychainSearchList, clock: any Clock<Duration>,
         password: SensitiveText = RandomPasswordGenerator().generate(), log: @escaping @Sendable (String) -> Void
     ) {
         self.directory = directory
         keychain = JobKeychain(path: directory + "/" + ExportKeychainName.make(jobID: jobID), password: password)
-        self.runner = runner
+        self.runner = Limited(runner: runner, clock: clock)
         self.list = list
         self.log = log
     }
@@ -86,6 +87,21 @@ public struct ExportKeychain: Sendable {
             throw Failure(reason: "“\(found.name)” is not for the app's team, \(teamID)")
         }
         return found.name
+    }
+
+    /// Stops a command that takes longer than `KeychainSearchList.limit`, as `security` does when macOS's keychain
+    /// service hangs: an export on a VM Mac's host has no job timeout. A VM guest imports its identity without it.
+    private struct Limited: ProcessRunner {
+        let runner: any ProcessRunner
+        let clock: any Clock<Duration>
+
+        /// Nobody here reads the lines as they come.
+        func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome {
+            guard let outcome = try await runner.run(command, limit: KeychainSearchList.limit, clock: clock) else {
+                throw KeychainSearchList.Problem(hung: command)
+            }
+            return outcome
+        }
     }
 
     private func remove() async {

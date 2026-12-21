@@ -32,7 +32,7 @@ import Testing
         func keychain(_ other: UUID? = nil) -> ExportKeychain {
             let id = other ?? jobID
             return ExportKeychain(
-                jobID: id, directory: directory(id), runner: security, list: list,
+                jobID: id, directory: directory(id), runner: security, list: list, clock: clock,
                 password: SensitiveText("keychain-password"), log: log.append)
         }
     }
@@ -196,6 +196,21 @@ import Testing
         #expect(fixture.security.searchList == Self.users + [fixture.path])
         _ = await ExportKeychain.sweep(jobsDirectories: [fixture.jobs], list: fixture.list)
         #expect(fixture.security.searchList == Self.users)
+    }
+
+    /// An export on a VM Mac's host has no job timeout: nothing else would end it. These do not write the user's list,
+    /// so they are stopped.
+    @Test(arguments: [("import identity-key.pem", "import"), ("find-identity", "find-identity")])
+    func aCertificateThatTakesTooLongToPutInPlaceIsNotExportedWith(hangs: String, command: String) async {
+        let fixture = Fixture()
+        fixture.security.state.withLock { $0.hangs = hangs }
+        _ = await fixture.clock.ticking {
+            await #expect(throws: ExportKeychain.Failure(reason: "security \(command) did not answer within 30 seconds")) {
+                try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in Issue.record("exported") }
+            }
+        }
+        #expect(fixture.security.searchList == Self.users)
+        #expect(!fixture.isLeftOver)
     }
 
     /// The sweep runs before the worker's first heartbeat.
