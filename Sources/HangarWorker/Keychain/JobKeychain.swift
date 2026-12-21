@@ -68,6 +68,27 @@ public struct JobKeychain: Sendable, Equatable {
         input("set-key-partition-list -S \(partitions) -s -k", password: password, path: path)
     }
 
+    // MARK: Creating it
+
+    /// Creates the keychain file, which stays unlocked: with no timeout, it does not lock during a long archive or
+    /// export.
+    func create(runner: any ProcessRunner) async throws {
+        let password = try readPassword()
+        try await Self.interactive("create-keychain", Self.createInput(password: password, path: path), runner: runner)
+        try await require(["set-keychain-settings", path], "security set-keychain-settings", runner: runner)
+    }
+
+    /// Runs one command of `security -i`, which keeps what is in it off every command line.
+    static func interactive(
+        _ what: String, _ input: SensitiveText, runner: any ProcessRunner, tolerating: String? = nil
+    ) async throws {
+        let outcome = try await runner.run(
+            ProcessCommand(executable: "/usr/bin/security", arguments: ["-i"], environment: environment, standardInput: input),
+            onLine: { _ in })
+        if outcome.exitCode != 0, let tolerating, outcome.output.contains(tolerating) { return }
+        guard outcome.exitCode == 0 else { throw JobKeychainError.failed(what, exitCode: outcome.exitCode) }
+    }
+
     // MARK: Before a job
 
     /// Unlocks the keychain and makes it the default and the first on the user's search list (keeping the others).
