@@ -82,9 +82,10 @@ public struct HangarTools: Sendable {
             name: "server_status", title: "Server status",
             description: """
                 The Hangar server's version, this token's name and scope (read < deploy < configure), whether App Store \
-                Connect and GitHub are set up, the state of the signing certificate VM archives use, and how many build \
-                Macs are online. Call it first to see what you can do. The signing certificate is read-only here: only \
-                the user can create, renew, import or remove it, in Settings › Signing.
+                Connect and GitHub are set up, the state of the signing certificate VM archives use and of the Developer \
+                ID certificate Macs without their own export with, and how many build Macs are online. Call it first to \
+                see what you can do. The certificates are read-only here: only the user can create, renew, import or \
+                remove them, in Settings › Signing.
                 """,
             inputSchema: Schema.object([:]), hints: .read
         ) { _ in
@@ -95,6 +96,8 @@ public struct HangarTools: Sendable {
                 var appStoreConnect: String
                 var github: String
                 var signing: String?
+                /// Absent from a server that does not keep one.
+                var developerID: String?
                 var machinesOnline: Int
                 var machines: Int
             }
@@ -109,6 +112,7 @@ public struct HangarTools: Sendable {
             let settings = try await api.settings()
             let machines = try await api.machines()
             let signing = try? await api.signingStatus()
+            let developerID = try? await api.signingStatus(.developerID)
             return try .json(
                 Status(
                     server: server.absoluteString, version: health.version,
@@ -121,7 +125,7 @@ public struct HangarTools: Sendable {
                         ?? "not configured: deploys and TestFlight need it (Settings in the web UI)",
                     github: settings.github.map { "configured" + ($0.login.map { " as \($0)" } ?? "") }
                         ?? (settings.githubTokenSet ? "configured" : "not configured: private repositories need it"),
-                    signing: signing.map(Self.signingLine),
+                    signing: signing.map(Self.signingLine), developerID: developerID.map(Self.developerIDLine),
                     machinesOnline: machines.filter { $0.isOnline(now: now()) }.count, machines: machines.count))
         }
     }
@@ -138,6 +142,20 @@ public struct HangarTools: Sendable {
         case .active, .none: "active until \(until)"
         }
         return "\(state) (\(identity.name), \(identity.origin == .created ? "created by Hangar" : "imported"))"
+    }
+
+    /// The same for the Developer ID certificate, which is only ever imported.
+    static func developerIDLine(_ status: SigningStatus) -> String {
+        guard let identity = status.identity else {
+            return "no Developer ID certificate: only Macs with their own can export Developer ID apps until the user imports one in Settings › Signing"
+        }
+        let until = ISO8601DateFormatter().string(from: identity.expiresAt)
+        let state = switch status.state {
+        case .expired: "expired \(until): the user has to import a new one in Settings › Signing"
+        case .expiring: "expiring \(until): the user has to import a new one in Settings › Signing"
+        case .active, .none: "active until \(until)"
+        }
+        return "\(state) (\(identity.name))"
     }
 
     var listApps: MCPTool {

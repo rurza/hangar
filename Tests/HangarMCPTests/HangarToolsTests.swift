@@ -497,9 +497,16 @@ final class TestClock: Sendable {
                 name: "Apple Development: Created via API (TEAM123456)", teamID: "TEAM123456", serialNumber: "01",
                 expiresAt: Fixtures.t0, createdAt: Fixtures.t0, origin: .created, ascCertificateID: "CERT1"),
             canCreate: true))
+        transport.on("GET signing/developer-id", json: SigningStatus(
+            state: .expired,
+            identity: SigningIdentityInfo(
+                name: "Developer ID Application: Acme Ltd (TEAM123456)", teamID: "TEAM123456", serialNumber: "02",
+                expiresAt: Fixtures.t0, createdAt: Fixtures.t0, origin: .imported),
+            canCreate: false))
         let output = try await Fixtures.call("server_status", tools)
         #expect(!output.isError)
         #expect(output.text.contains("expiring") && output.text.contains("created by Hangar"))
+        #expect(output.text.contains("import a new one in Settings › Signing (Developer ID Application: Acme Ltd (TEAM123456))"))
         #expect(!output.text.contains("p12"))
         #expect(transport.requests("POST", "signing/certificate").isEmpty)
         #expect(transport.requests("POST", "signing/import").isEmpty)
