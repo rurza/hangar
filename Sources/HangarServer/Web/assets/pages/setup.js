@@ -285,7 +285,7 @@ function ascStep(getStatus, onChange, signal) {
           ? `Connected with key ${key.keyID}`
           : `Connected — ${appCountText(appCount)} in App Store Connect`),
         h('p', { class: 'card-note' }, key.kind === 'team'
-          ? `Team key ${key.keyID}. Builds sign with the key (cloud-managed signing).`
+          ? `Team key ${key.keyID}. TestFlight and App Store builds are signed with it.`
           : `Individual key ${key.keyID}. Builds sign with the Apple account signed in to Xcode on each build Mac.`),
         h('div', { class: 'card-actions' }, button('Replace Key', {
           kind: 'plain', class: 'button button-plain button-small',
