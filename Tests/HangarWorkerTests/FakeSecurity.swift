@@ -9,7 +9,8 @@ import Synchronization
 /// test scripts it; it leaves an exported app for `-exportArchive`.
 ///
 /// Like the real runner, it refuses to start a command in a cancelled task. It gives way before it answers, so two
-/// exports that did not take turns would overlap.
+/// exports that did not take turns would overlap. With `whileChanging` set, a command that changes the list empties it
+/// first, as `security` does, and waits there: one whose task is cancelled meanwhile never writes the new list.
 final class FakeSecurity: ProcessRunner {
     struct State {
         var searchList = ["/Users/me/Library/Keychains/login.keychain-db", "/Users/me/Library/Keychains/work.keychain-db"]
@@ -18,6 +19,10 @@ final class FakeSecurity: ProcessRunner {
         var lent: String? = FakeSecurity.lentName
         var listFails = false
         var deleteFails = false
+        /// Awaited in the middle of every change of the list, while the list is empty.
+        var whileChanging: (@Sendable () async -> Void)?
+        /// The next command that starts like this (`asked`) fails and leaves the list empty.
+        var emptiesList: String?
         var commands: [ProcessCommand] = []
         /// The search list whenever an export ran.
         var listAtExport: [[String]] = []
@@ -33,15 +38,17 @@ final class FakeSecurity: ProcessRunner {
     var listAtExport: [[String]] { state.withLock { $0.listAtExport } }
     /// What `security` was asked, `-i` lines included, without the password and with each file by its name.
     var asked: [String] {
-        commands.filter { $0.executable == "/usr/bin/security" }.map { command in
-            (command.standardInput?.value ?? command.arguments.joined(separator: " "))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(separator: " ").map { word in
-                    let bare = word.trimmingCharacters(in: ["\""])
-                    return bare.hasPrefix("/") ? (bare as NSString).lastPathComponent : bare
-                }
-                .joined(separator: " ")
-        }
+        commands.filter { $0.executable == "/usr/bin/security" }.map(Self.line)
+    }
+
+    private static func line(_ command: ProcessCommand) -> String {
+        (command.standardInput?.value ?? command.arguments.joined(separator: " "))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ").map { word in
+                let bare = word.trimmingCharacters(in: ["\""])
+                return bare.hasPrefix("/") ? (bare as NSString).lastPathComponent : bare
+            }
+            .joined(separator: " ")
     }
 
     func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome {
@@ -55,9 +62,30 @@ final class FakeSecurity: ProcessRunner {
             }
             return try await recording.run(command, onLine: onLine)
         }
+        if let refused = empty(for: command) { return refused }
+        if command.arguments.contains("-s") || command.arguments.first == "delete-keychain",
+            let wait = state.withLock({ $0.whileChanging })
+        {
+            let old = state.withLock { state in
+                defer { state.searchList = [] }
+                return state.searchList
+            }
+            await wait()
+            try Task.checkCancellation()
+            state.withLock { $0.searchList = old }
+        }
         let answer = answer(to: command)
         for _ in 0..<20 { await Task.yield() }
         return answer
+    }
+
+    private func empty(for command: ProcessCommand) -> ProcessOutcome? {
+        state.withLock { state in
+            guard let line = state.emptiesList, Self.line(command).hasPrefix(line) else { return nil }
+            state.emptiesList = nil
+            state.searchList = []
+            return ProcessOutcome(exitCode: 1, output: "")
+        }
     }
 
     private func answer(to command: ProcessCommand) -> ProcessOutcome {

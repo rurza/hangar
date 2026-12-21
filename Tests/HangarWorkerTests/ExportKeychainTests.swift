@@ -52,7 +52,9 @@ import Testing
             "set-key-partition-list -S apple-tool:,apple:,codesign: -s -k keychain-password \(name)",
             "list-keychains -d user",
             "list-keychains -d user -s login.keychain-db work.keychain-db \(name)",
+            "list-keychains -d user",
             "find-identity -v -p codesigning \(name)",
+            "list-keychains -d user",
             "delete-keychain \(name)",
             "list-keychains -d user",
         ])
@@ -86,6 +88,43 @@ import Testing
         #expect(fixture.security.searchList.last == fixture.path)
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(fixture.security.searchList == Self.users)
+        #expect(!fixture.isLeftOver)
+    }
+
+    /// `security` empties the user's list before it writes the new one: a job cancelled in between must not stop it.
+    @Test func aJobCancelledWhileTheListIsWrittenKeepsTheUsersKeychains() async {
+        let fixture = Fixture()
+        let (changing, started) = AsyncStream.makeStream(of: Void.self)
+        let (cancelled, goOn) = AsyncStream.makeStream(of: Void.self)
+        fixture.security.state.withLock {
+            $0.whileChanging = {
+                started.finish()
+                for await _ in cancelled {}
+            }
+        }
+        let task = Task {
+            try await fixture.keychain().with(Self.identity) { _ in Issue.record("exported") }
+        }
+        for await _ in changing {}
+        task.cancel()
+        goOn.finish()
+
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(fixture.security.searchList == Self.users)
+        #expect(!fixture.isLeftOver)
+    }
+
+    /// Whatever stops `security` halfway, the user gets their list back: when the certificate is put on it, and when
+    /// it is taken off.
+    @Test(arguments: ["list-keychains -d user -s", "delete-keychain"])
+    func aListThatLostTheUsersKeychainsIsWrittenAgain(change: String) async {
+        let fixture = Fixture()
+        fixture.security.state.withLock { $0.emptiesList = change }
+        let result = try? await fixture.keychain().with(Self.identity) { _ in "exported" }
+
+        #expect(fixture.security.state.withLock { $0.emptiesList } == nil)
+        #expect(result == (change == "delete-keychain" ? "exported" : nil))
         #expect(fixture.security.searchList == Self.users)
         #expect(!fixture.isLeftOver)
     }

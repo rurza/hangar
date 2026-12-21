@@ -43,8 +43,8 @@ public struct ExportKeychain: Sendable {
         } catch {
             result = .failure(error)
         }
-        // In a task of its own: a job is stopped by cancelling its task, which would stop `security` too.
-        await Task { await remove() }.value
+        // Also when the job was stopped: `delete` runs in a cancelled task too.
+        await remove()
         return try result.get()
     }
 
@@ -52,10 +52,11 @@ public struct ExportKeychain: Sendable {
         do {
             try FileManager.default.createDirectory(
                 atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try await keychain.create(runner: runner)
+            let list = KeychainSearchList(runner: runner)
+            try await list.create(keychain)
             try await IdentityImport.run(
                 p12: identity.p12, password: identity.password, into: keychain, directory: directory, runner: runner)
-            try await KeychainSearchList(runner: runner).append(keychain.path)
+            try await list.append(keychain.path)
             return try await certificate()
         } catch let error as CancellationError {
             throw error
