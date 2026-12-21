@@ -77,6 +77,8 @@ import Testing
         var team: String
         /// It is another export's, running at the same time, and not in the login keychain.
         var borrowed = false
+        /// `security` cannot say which keychains there are.
+        var listFails = false
         var isUsed: Bool
     }
 
@@ -88,6 +90,7 @@ import Testing
         Own(testDescription: "the archive's team", archiveTeam: "OTHER456", team: "OTHER456", isUsed: true),
         Own(testDescription: "not the archive's team", archiveTeam: "OTHER456", team: "TEAM123", isUsed: false),
         Own(testDescription: "another export's", workflowTeam: "TEAM123", team: "TEAM123", borrowed: true, isUsed: false),
+        Own(testDescription: "nobody knows whose", workflowTeam: "TEAM123", team: "TEAM123", borrowed: true, listFails: true, isUsed: false),
     ])
     func theMacsOwnCertificateIsUsedInstead(_ own: Own) async throws {
         let fixture = try Fixture(workflowTeam: own.workflowTeam, archiveTeam: own.archiveTeam)
@@ -96,6 +99,7 @@ import Testing
         fixture.security.state.withLock {
             if own.borrowed { $0.searchList.append(keychain) }
             $0.identities[keychain] = name
+            $0.listFails = own.listFails
         }
         let list = fixture.security.searchList
 

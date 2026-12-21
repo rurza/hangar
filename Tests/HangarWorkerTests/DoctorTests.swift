@@ -21,6 +21,8 @@ import Testing
         runner.script({ $0.arguments == ["-n", "hw.perflevel0.physicalcpu"] }, lines: ["10"])
         runner.script({ $0.arguments == ["-n", "hw.memsize"] }, lines: ["17179869184"])
         runner.script({ $0.executable.hasSuffix("pmset") }, lines: battery)
+        runner.script(
+            { $0.arguments.first == "list-keychains" }, lines: ["    \"/Users/me/Library/Keychains/login.keychain-db\""])
         return runner
     }
 

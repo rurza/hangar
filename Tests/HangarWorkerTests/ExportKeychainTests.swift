@@ -198,7 +198,8 @@ import Testing
         let runner = RecordingProcessRunner()
         runner.scriptHang { $0.executable == "/usr/bin/security" }
         let list = KeychainSearchList(runner: runner, clock: clock, turns: KeychainSearchList.Turns())
-        await clock.ticking { _ = await ExportKeychain.sweep(jobsDirectories: ["/w/jobs"], list: list) }
+        let lines = await clock.ticking { await ExportKeychain.sweep(jobsDirectories: ["/w/jobs"], list: list) }
+        #expect(lines == ["could not look for leftover export keychains: security list-keychains did not answer within 30 seconds"])
     }
 
     /// A VM Mac with two slots: each export adds its keychain to the list the other one is changing.

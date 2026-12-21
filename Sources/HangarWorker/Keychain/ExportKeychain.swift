@@ -100,7 +100,8 @@ public struct ExportKeychain: Sendable {
     }
 
     static func sweep(jobsDirectories: [String], list: KeychainSearchList) async -> [String] {
-        guard let listed = try? await list.paths() else { return [] }
+        let listed: [String]
+        do { listed = try await list.paths() } catch { return ["could not look for leftover export keychains: \(error)"] }
         // As given, and as `security` prints them: /private/var/… for /var/….
         let roots = jobsDirectories.flatMap { directory in
             [URL(fileURLWithPath: directory).standardizedFileURL.path] + (realpath(directory, nil).map { resolved in
