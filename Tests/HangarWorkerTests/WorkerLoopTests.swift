@@ -299,12 +299,12 @@ private final class FakeUpdater: WorkerUpdating {
         await task.value
     }
 
-    /// Each heartbeat reports the keychain's Apple Development certificates; an export the server hands out is done
-    /// and sent back under the password the worker chose.
+    /// Each heartbeat reports the keychain's certificates, of both kinds; an export the server hands out is done and
+    /// sent back under the password the worker chose.
     @Test func reportsTheKeychainAndAnswersAnExport() async throws {
         let directory = Self.dataDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
-        let request = KeychainExportRequest(id: UUID(), sha1: "AB12")
+        let request = KeychainExportRequest(id: UUID(), sha1: "D1D1")
         let connection = ScriptedConnection(heartbeatResponses: [HeartbeatResponse(keychainExport: request)])
         let keychain = StubKeychain()
         let loop = WorkerLoop(
@@ -315,9 +315,10 @@ private final class FakeUpdater: WorkerUpdating {
         let task = Task { await loop.run() }
         await Self.eventually { !connection.keychainExports.isEmpty }
         #expect(connection.heartbeats.first?.report.developmentIdentities?.map(\.sha1) == ["AB12"])
+        #expect(connection.heartbeats.first?.report.developerIDIdentities?.map(\.sha1) == ["D1D1"])
         let (id, upload) = try #require(connection.keychainExports.first)
         #expect(id == request.id)
-        #expect(upload.p12 == Data("p12 for AB12".utf8))
+        #expect(upload.p12 == Data("p12 for D1D1".utf8))
         #expect(upload.password == keychain.lastPassword)
         #expect(upload.error == nil)
         task.cancel()
@@ -540,15 +541,18 @@ private final class FakeUpdater: WorkerUpdating {
     }
 }
 
-/// One Apple Development identity; its export is a fixed blob, and the password asked for is remembered.
+/// One identity of each kind; an export is a fixed blob, and the password asked for is remembered.
 private final class StubKeychain: KeychainIdentitySource, @unchecked Sendable {
     private let lock = NSLock()
     private var password: String?
     var lastPassword: String? { lock.withLock { password } }
 
     func identities(_ kind: SigningIdentityKind, now: Date) throws -> [KeychainIdentity] {
-        guard kind == .development else { return [] }
-        return [KeychainIdentity(sha1: "AB12", name: "Apple Development: Jane Doe (X)", teamID: "T", expiresAt: now.addingTimeInterval(86_400))]
+        let (sha1, name) = switch kind {
+        case .development: ("AB12", "Apple Development: Jane Doe (X)")
+        case .developerID: ("D1D1", "Developer ID Application: Acme Ltd (T)")
+        }
+        return [KeychainIdentity(sha1: sha1, name: name, teamID: "T", expiresAt: now.addingTimeInterval(86_400))]
     }
 
     func exportP12(sha1: String, password: String) throws -> Data {

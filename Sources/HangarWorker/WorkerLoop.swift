@@ -88,8 +88,8 @@ public actor WorkerLoop {
     /// Whether a sweep has run since the server first said what it needs: the first one after start-up cannot
     /// remove an image yet.
     private var sweptWithNeeds = false
-    /// The user's keychain, whose Apple Development identities each heartbeat reports and which the owner may ask to
-    /// export (Settings › Signing); nil reports none and exports nothing.
+    /// The user's keychain, whose Apple Development and Developer ID identities each heartbeat reports and which the
+    /// owner may ask to export (Settings › Signing); nil reports none and exports nothing.
     private let keychain: (any KeychainIdentitySource)?
     /// The export the server asked for that is running (macOS may be asking on this Mac): one at a time.
     private var exportingKeychainID: UUID?
@@ -245,7 +245,10 @@ public actor WorkerLoop {
             do {
                 var report = await doctor.report(runningJobIDs: jobs.runningIDs)
                 report.binarySHA256 = WorkerSelfUpdate.executableSHA256
-                if let keychain { report.developmentIdentities = try? keychain.developmentIdentities(now: Date()) }
+                if let keychain {
+                    report.developmentIdentities = try? keychain.identities(.development, now: Date())
+                    report.developerIDIdentities = try? keychain.identities(.developerID, now: Date())
+                }
                 let response = try await connection.heartbeat(HeartbeatRequest(report: report))
                 backoff.reset()
                 jobs.cancel(response.cancelJobIDs)
