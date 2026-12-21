@@ -804,7 +804,8 @@ function machinesStep(getStatus, onChange, context) {
         'VM builds sign archives with Hangar’s own Apple Development certificate, and wait until it has one. '
         + 'Create it, or take one from a keychain, once in ',
         h('a', { href: '/settings', 'data-link': true }, 'Settings › Signing'),
-        '. Distribution signing for exports and TestFlight stays with App Store Connect.'),
+        ', and import your Developer ID certificate there if you share Mac apps outside the App Store. App Store '
+        + 'Connect signs what goes to TestFlight and the App Store.'),
       individual && noAccount.length
         ? h('div', { class: 'signing signing-warning', role: 'note' },
           h('span', { class: 'signing-icon', 'aria-hidden': 'true' }, '!'),

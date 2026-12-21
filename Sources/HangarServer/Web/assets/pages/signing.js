@@ -1,18 +1,15 @@
-// Settings › Signing: the one Apple Development certificate VM builds sign archives with. The page shows what the
-// certificate says about itself, never the identity: the .p12 and its password stay on the server. Hangar creates a
-// certificate only when this page's Create (or Renew) is confirmed, or `hangar signing create` is run.
+// Settings › Signing: a card for each certificate Hangar keeps (signing-model.js). A card shows what its certificate
+// says about itself, never the identity: the .p12 and its password stay on the server. Hangar creates only the one for
+// VM builds, and only when its card's Create (or Renew) is confirmed, or `hangar signing create` is run.
 
 import { api } from '../api.js';
 import { button, card, confirm, field, h, replaceChildren, toast } from '../ui.js';
+import { certificateDay as day, foundCertificates } from '../signing-model.js';
 import { problem, withBusy } from './setup.js';
 
-const dayFormat = new Intl.DateTimeFormat('en', { year: 'numeric', month: 'short', day: 'numeric' });
 const DAY = 86_400_000;
-
-/** "6 Nov 2027". */
-function day(value) {
-  return dayFormat.format(new Date(value));
-}
+// The server may look up online what issued an imported certificate.
+const IMPORT_TIMEOUT_MS = 90_000;
 
 function fact(label, value) {
   return h('div', { class: 'fact' },
@@ -37,23 +34,26 @@ function stateLine(status) {
 }
 
 /**
- * The Signing card. `getSettings` gives the `/settings` status, for whether a team key is set: creating a certificate
- * needs one.
+ * The card of one of the `signingKinds`. `getSettings` gives the `/settings` status, for whether a team key is set:
+ * creating a certificate needs one.
  */
-export function signingCard(getSettings, { signal }) {
-  const element = card({ class: 'settings-card' });
+export function signingCard(kind, getSettings, { signal }) {
+  const element = card({ class: 'settings-card', role: 'group', 'aria-label': kind.title });
   let status = null;
   let importing = false;
-  // Certificates in the keychains Hangar can reach, as {identity, source}: the server Mac's own (source null; listed
-  // only when this page is open on that Mac) and each machine's, which its worker exports. Null until loaded.
+  // The `foundCertificates`, the server Mac's own only when this page is open on that Mac. Null until loaded.
   let keychain = null;
+
+  function show(...content) {
+    replaceChildren(element, h('h3', { class: 'signing-card-title' }, kind.title), ...content);
+  }
 
   async function load() {
     try {
-      status = await api.get('/signing', { signal });
+      status = await api.get(kind.path, { signal });
     } catch (error) {
       if (error.code === 'aborted') return;
-      replaceChildren(element, problem(error.message));
+      show(problem(error.message));
       return;
     }
     render();
@@ -62,24 +62,22 @@ export function signingCard(getSettings, { signal }) {
   function render() {
     if (!status) return;
     if (importing) {
-      replaceChildren(element, importForm());
+      show(importForm());
       return;
     }
     const teamKey = getSettings()?.appStoreConnect?.kind === 'team';
     const identity = status.identity;
     const actions = [];
-    let note = null;
 
     if (!identity) {
-      if (teamKey) actions.push(createButton('Create Hangar’s Signing Certificate', 'primary'));
+      let note = null;
+      if (kind.creates && teamKey) actions.push(createButton('Create Hangar’s Signing Certificate', 'primary'));
       actions.push(button('Import .p12', { onClick: () => { importing = true; render(); focusFirst(); } }));
-      if (!teamKey) note = 'Creating a certificate needs a team App Store Connect key (with an Issuer ID). You can still import a .p12 you have.';
-      else if (!status.canCreate) note = status.createBlockedReason;
-      replaceChildren(element,
+      if (kind.creates && !teamKey) note = 'Creating a certificate needs a team App Store Connect key (with an Issuer ID). You can still import a .p12 you have.';
+      else if (kind.creates && !status.canCreate) note = status.createBlockedReason;
+      show(
         headline('', 'No certificate'),
-        h('p', { class: 'card-detail' },
-          'VM builds need an Apple Development certificate to sign archives, and wait until Hangar has one. '
-          + 'Create it here once, or import one you already have.'),
+        h('p', { class: 'card-detail' }, kind.empty),
         note ? h('p', { class: 'card-note' }, note) : null,
         keychainSection(),
         h('div', { class: 'card-actions' }, actions));
@@ -87,17 +85,13 @@ export function signingCard(getSettings, { signal }) {
       return;
     }
 
-    const renewable = status.state === 'expiring' || status.state === 'expired';
-    if (renewable && teamKey) actions.push(createButton('Renew', 'primary'));
+    if (kind.creates && teamKey && status.state !== 'active') actions.push(createButton('Renew', 'primary'));
     actions.push(removeButton());
-    if (renewable && !teamKey) note = 'Renewing needs a team App Store Connect key. You can also remove this one and import another .p12.';
-    else if (renewable && !status.canCreate) note = status.createBlockedReason;
-    else if (!renewable) note = `Renewal opens 30 days before it expires, on ${day(new Date(identity.expiresAt) - 30 * DAY)}.`;
-    else if (status.state === 'expired') note = 'VM archives wait until it is renewed or replaced.';
+    const note = kind.note(status, teamKey);
     const origin = identity.origin === 'created'
       ? `Created by Hangar on ${day(identity.createdAt)}`
       : `Imported on ${day(identity.createdAt)}`;
-    replaceChildren(element,
+    show(
       stateLine(status),
       h('dl', { class: 'facts' },
         fact('Certificate', identity.name),
@@ -110,26 +104,11 @@ export function signingCard(getSettings, { signal }) {
   async function loadKeychain() {
     keychain = [];
     const [local, machines] = await Promise.all([
-      api.get('/signing/keychain', { signal }).catch((error) => (error.code === 'aborted' ? null : [])),
+      api.get(kind.keychainPath, { signal }).catch((error) => (error.code === 'aborted' ? null : [])),
       api.get('/machines', { signal }).catch(() => []),
     ]);
     if (local === null) return;
-    // The server Mac's own certificates first (exported here, at once), then each Mac's that its worker reports;
-    // one entry per certificate.
-    const seen = new Set();
-    const found = [];
-    for (const identity of local) {
-      seen.add(identity.sha1);
-      found.push({ identity, source: null });
-    }
-    for (const machine of machines) {
-      for (const identity of machine.report?.developmentIdentities ?? []) {
-        if (seen.has(identity.sha1)) continue;
-        seen.add(identity.sha1);
-        found.push({ identity, source: machine });
-      }
-    }
-    keychain = found;
+    keychain = foundCertificates(kind, local, machines);
     if (status && !status.identity && !importing) render();
   }
 
@@ -155,7 +134,7 @@ export function signingCard(getSettings, { signal }) {
     if (keychain.length === 0) {
       return h('p', { class: 'card-note' },
         'Is the certificate in a Mac’s keychain? Add that Mac to Hangar and it shows up here, or run ',
-        h('code', null, 'hangar signing import --keychain'), ' in Terminal on it.');
+        h('code', null, kind.importCommand), ' in Terminal on it.');
     }
     const anyRemote = keychain.some((entry) => entry.source);
     return h('div', { class: 'keychain-identities' },
@@ -169,14 +148,16 @@ export function signingCard(getSettings, { signal }) {
             try {
               if (source) {
                 const started = await api.post(
-                  '/signing/keychain/import', { sha1: identity.sha1, machineID: source.id }, { signal });
+                  '/signing/keychain/import',
+                  { sha1: identity.sha1, machineID: source.id, kind: kind.importKind }, { signal });
                 status = await followImport(started, use);
               } else {
                 use.textContent = 'Click Allow on this Mac…';
                 status = await api.post(
-                  '/signing/keychain/import', { sha1: identity.sha1 }, { signal, timeoutMs: 180_000 });
+                  '/signing/keychain/import',
+                  { sha1: identity.sha1, kind: kind.importKind }, { signal, timeoutMs: 180_000 });
               }
-              toast('Imported the signing certificate', 'success');
+              toast(`Imported the ${kind.name}`, 'success');
               render();
             } catch (error) {
               use.disabled = false;
@@ -244,24 +225,22 @@ export function signingCard(getSettings, { signal }) {
       kind: 'plain-destructive', class: 'button button-plain-destructive',
       onClick: async () => {
         const confirmed = await confirm({
-          title: 'Remove the signing certificate?',
-          message: 'Hangar deletes its stored copy, and VM archives wait until there is another. The certificate is '
-            + `not revoked: it stays valid at Apple until ${day(status.identity.expiresAt)}. Revoke it in the Apple `
-            + 'Developer website if you no longer need it.',
+          title: `Remove the ${kind.name}?`,
+          message: kind.removal(status.identity),
           confirmLabel: 'Remove',
           destructive: true,
         });
         if (!confirmed) return;
         try {
           control.disabled = true;
-          status = await api.del('/signing');
+          status = await api.del(kind.path);
         } catch (error) {
           toast(error.message, 'error');
           if (control.isConnected) control.disabled = false;
           return;
         }
         render();
-        toast('Removed the signing certificate', 'success');
+        toast(`Removed the ${kind.name}`, 'success');
         focusFirst();
       },
     });
@@ -325,7 +304,8 @@ export function signingCard(getSettings, { signal }) {
         }
         replaceChildren(message);
         try {
-          status = await withBusy(save, 'Checking…', () => api.post('/signing/import', { p12: file.base64, password: password.value }));
+          status = await withBusy(save, 'Checking…', () => api.post(
+            `${kind.path}/import`, { p12: file.base64, password: password.value }, { timeoutMs: IMPORT_TIMEOUT_MS }));
         } catch (error) {
           replaceChildren(message, problem(error.message));
           return;
@@ -333,7 +313,7 @@ export function signingCard(getSettings, { signal }) {
         password.value = '';
         importing = false;
         render();
-        toast('Imported the signing certificate', 'success');
+        toast(`Imported the ${kind.name}`, 'success');
         focusFirst();
       },
     });
@@ -342,9 +322,7 @@ export function signingCard(getSettings, { signal }) {
       onClick: () => { importing = false; render(); focusFirst(); },
     });
     return h('div', { class: 'form' },
-      h('p', { class: 'card-detail' },
-        'Export your Apple Development certificate with its private key from Keychain Access as a .p12. '
-        + 'Hangar creates nothing at Apple when you import one.'),
+      h('p', { class: 'card-detail' }, kind.exportFrom),
       zone,
       field({ label: '.p12 password', hint: 'The password you chose when you exported it. Hangar doesn’t keep it.', control: password }),
       message,

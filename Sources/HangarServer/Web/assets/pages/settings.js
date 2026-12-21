@@ -1,4 +1,4 @@
-// The Settings page: the App Store Connect key, the signing certificate, the GitHub token, who has access, agent tokens, global
+// The Settings page: the App Store Connect key, the signing certificates, the GitHub token, who has access, agent tokens, global
 // variables and About. The key and the token are write-only: the page shows whether they are set, never their
 // values, and never pre-fills them.
 
@@ -8,6 +8,7 @@ import { variableGroupsEditor, variablesEditor } from './variables.js';
 import { agentTokensEditor } from './agent-tokens.js';
 import { accessCard } from './access.js';
 import { diskUsageText, gbText, retentionText } from '../disk-usage.js';
+import { signingKinds } from '../signing-model.js';
 import { signingCard } from './signing.js';
 import {
   ASC_KEYS_URL, appCountText, GH_NOTE, GITHUB_TOKEN_URL, externalLink, issuerField, keyDropZone, problem, withBusy,
@@ -23,7 +24,8 @@ export async function settingsPage(params, context) {
   const about = card({ class: 'settings-card' });
   const asc = ascCard(() => status, (options) => refresh(asc, options));
   const github = githubCard(() => status, (options) => refresh(github, options));
-  const signing = signingCard(() => status, { signal });
+  const signing = signingCard(signingKinds.development, () => status, { signal });
+  const developerID = signingCard(signingKinds.developerID, () => status, { signal });
   const developmentKey = developmentKeyCard(() => status, (options) => refresh(developmentKey, options));
 
   /**
@@ -38,7 +40,7 @@ export async function settingsPage(params, context) {
       toast(error.message, 'error');
     }
     if (redraw) changed.render();
-    // Whether a team key is set decides whether Signing can offer Create.
+    // Whether a team key is set decides whether VM builds' card can offer Create.
     if (changed === asc) signing.render();
     renderAbout();
   }
@@ -65,9 +67,8 @@ export async function settingsPage(params, context) {
     }, asc.element),
     section({
       title: 'Signing',
-      footer: 'VM builds sign development archives with this one certificate. Exports and TestFlight uploads stay '
-        + 'signed by App Store Connect.',
-    }, signing.element),
+      footer: 'App Store Connect signs what goes to TestFlight and the App Store. Hangar keeps no certificate for that.',
+    }, h('div', { class: 'signing-cards' }, signing.element, developerID.element)),
     section({
       title: 'Development Key',
       footer: 'Optional. VM builds never get the key above. A VM archive signs with development profiles Hangar '
