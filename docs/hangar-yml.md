@@ -80,7 +80,7 @@ An action archives a scheme or runs its tests, like Xcode Cloud's Archive and Te
 A `developer-id` archive is exported with a Developer ID Application certificate. An App Store Connect key cannot use the one Apple manages in the cloud, so Hangar needs yours:
 
 - Import it once in **Settings › Signing**, or with `hangar signing developer-id import`. Every Mac in Hangar can then export the app.
-- A Mac with its own valid certificate for the workflow's `team:` uses that one. Any other gets the imported one when its export starts, in a temporary keychain that is deleted when the export ends. The `export` step's log says which certificate signs.
+- A Mac with its own valid certificate for the app's team uses that one. That is the workflow's `team:`, or the team that signed the archive when the workflow names none. Any other gets the imported one when its export starts, in a temporary keychain that is deleted when the export ends. The `export` step's log says which certificate signs.
 - With neither, the deploy check says "no Developer ID certificate: import one in Settings › Signing". A build deployed anyway waits in the queue with the same note, before anything is compiled.
 - When the server's App Store Connect key is not a team key, the Apple account in the Mac's Xcode signs instead.
 

@@ -272,10 +272,11 @@ struct FakeDeveloperIDCA {
     }
 
     private static func ask(
-        _ client: some TestClientProtocol, _ job: Job, token: String
+        _ client: some TestClientProtocol, _ job: Job, token: String, archiveTeam: String? = nil
     ) async throws -> (status: HTTPResponse.Status, data: Data) {
         try await client.execute(
-            uri: "/api/v1/worker/jobs/\(job.id.uuidString)/developer-id", method: .post, headers: WorkerAPITests.auth(token)
+            uri: "/api/v1/worker/jobs/\(job.id.uuidString)/developer-id", method: .post, headers: WorkerAPITests.auth(token),
+            body: try archiveTeam.map { try body(JobDeveloperIDRequest(teamID: $0)) }
         ) { ($0.status, Data($0.body.readableBytesView)) }
     }
 
@@ -336,6 +337,25 @@ struct FakeDeveloperIDCA {
             // t0 is 15 Jan 2027, 08:00 UTC: expired to the second.
             try Self.store(server, expiresAt: Self.t0)
             #expect(try await refusal() == "Hangar's Developer ID certificate expired on 15 Jan 2027: import a new one in Settings › Signing")
+        }
+    }
+
+    /// The team that signed the archive counts when the workflow names none: with another team's certificate the
+    /// export fails with Xcode's words. A worker that could not read it sends nothing.
+    @Test func withoutATeamInTheWorkflowTheArchivesCounts() async throws {
+        let setup = try await Setup(
+            workflow: "release", workflowFile: Self.workflowFile.replacingOccurrences(of: "    team: TEAM123456\n", with: ""))
+        let server = setup.fixture.server
+        let job = try #require(setup.build.jobs.first { $0.action.export == .developerID })
+        try Self.exporting(server, job)
+        try Self.store(server)
+        try await setup.fixture.test { client throws in
+            let refused = try await Self.ask(client, job, token: setup.token, archiveTeam: "OTHER12345")
+            #expect(try JSONCoding.decoder.decode(APIError.self, from: refused.data) == APIError(
+                code: "developer_id_unavailable",
+                message: "no Developer ID certificate for team OTHER12345: the one in Settings › Signing is for team TEAM123456"))
+            #expect(try await Self.ask(client, job, token: setup.token, archiveTeam: "TEAM123456").status == .ok)
+            #expect(try await Self.ask(client, job, token: setup.token).status == .ok)
         }
     }
 }

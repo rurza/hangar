@@ -39,7 +39,7 @@ import Testing
 
     @Test func theCertificateIsLastOnTheSearchListForTheExportAndThenGone() async throws {
         let fixture = Fixture()
-        let during = try await fixture.keychain().with(Self.identity) { certificate in
+        let during = try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { certificate in
             #expect(certificate == FakeSecurity.lentName)
             return fixture.security.searchList
         }
@@ -73,7 +73,7 @@ import Testing
     @Test func aFailedExportLeavesNothingBehind() async {
         let fixture = Fixture()
         await #expect(throws: ExportFailed.self) {
-            try await fixture.keychain().with(Self.identity) { _ in throw ExportFailed() }
+            try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in throw ExportFailed() }
         }
         #expect(fixture.security.searchList == Self.users)
         #expect(!fixture.isLeftOver)
@@ -84,7 +84,7 @@ import Testing
         let fixture = Fixture()
         let (exporting, started) = AsyncStream.makeStream(of: Void.self)
         let task = Task {
-            try await fixture.keychain().with(Self.identity) { _ in
+            try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in
                 started.finish()
                 try await Task.sleep(for: .seconds(3600))
             }
@@ -109,7 +109,7 @@ import Testing
             }
         }
         let task = Task {
-            try await fixture.keychain().with(Self.identity) { _ in Issue.record("exported") }
+            try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in Issue.record("exported") }
         }
         for await _ in changing {}
         task.cancel()
@@ -126,7 +126,7 @@ import Testing
     func aListThatLostTheUsersKeychainsIsWrittenAgain(change: String) async {
         let fixture = Fixture()
         fixture.security.state.withLock { $0.emptiesList = change }
-        let result = try? await fixture.keychain().with(Self.identity) { _ in "exported" }
+        let result = try? await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in "exported" }
 
         #expect(fixture.security.state.withLock { $0.emptiesList } == nil)
         #expect(result == (change == "delete-keychain" ? "exported" : nil))
@@ -134,11 +134,17 @@ import Testing
         #expect(!fixture.isLeftOver)
     }
 
-    @Test func aCertificateMacOSDoesNotAcceptIsNotExportedWith() async {
+    /// Xcode would only say that it found no certificate.
+    @Test(arguments: [
+        (nil, "macOS does not accept it for signing. It may be revoked; check it in Settings › Signing"),
+        ("Developer ID Application: Other Ltd (OTHER456)",
+            "“Developer ID Application: Other Ltd (OTHER456)” is not for the app's team, TEAM123"),
+    ])
+    func aCertificateThatCannotSignTheAppIsNotExportedWith(lent: String?, reason: String) async {
         let fixture = Fixture()
-        fixture.security.state.withLock { $0.lent = nil }
-        await #expect(throws: ExportKeychain.Failure.self) {
-            try await fixture.keychain().with(Self.identity) { _ in Issue.record("exported") }
+        fixture.security.state.withLock { $0.lent = lent }
+        await #expect(throws: ExportKeychain.Failure(reason: reason)) {
+            try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in Issue.record("exported") }
         }
         #expect(fixture.security.searchList == Self.users)
         #expect(!fixture.isLeftOver)
@@ -149,7 +155,7 @@ import Testing
         let fixture = Fixture()
         fixture.security.state.withLock { $0.listFails = true }
         await #expect(throws: ExportKeychain.Failure(reason: KeychainSearchList.Problem.unreadable.description)) {
-            try await fixture.keychain().with(Self.identity) { _ in Issue.record("exported") }
+            try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in Issue.record("exported") }
         }
         #expect(!fixture.security.commands.contains { $0.arguments.contains("-s") })
         #expect(!fixture.isLeftOver)
@@ -158,7 +164,7 @@ import Testing
     @Test func aKeychainThatCannotBeDeletedStillLeavesTheSearchList() async throws {
         let fixture = Fixture()
         fixture.security.state.withLock { $0.deleteFails = true }
-        try await fixture.keychain().with(Self.identity) { _ in }
+        try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in }
         #expect(fixture.security.searchList == Self.users)
         #expect(!fixture.isLeftOver)
         #expect(fixture.log.all == [
@@ -174,14 +180,14 @@ import Testing
         fixture.security.state.withLock { $0.whileChanging = { for await _ in hung {} } }
         await fixture.clock.ticking {
             await #expect(throws: ExportKeychain.Failure(reason: "security list-keychains did not answer within 30 seconds")) {
-                try await fixture.keychain().with(Self.identity) { _ in Issue.record("exported") }
+                try await fixture.keychain().with(Self.identity, teamID: "TEAM123") { _ in Issue.record("exported") }
             }
         }
         #expect(!fixture.isLeftOver)
 
         let before = fixture.security.commands.count
         await #expect(throws: ExportKeychain.Failure(reason: KeychainSearchList.Problem.changing.description)) {
-            try await fixture.keychain(UUID()).with(Self.identity) { _ in Issue.record("exported") }
+            try await fixture.keychain(UUID()).with(Self.identity, teamID: "TEAM123") { _ in Issue.record("exported") }
         }
         #expect(fixture.security.commands.count == before)
 
@@ -209,7 +215,7 @@ import Testing
         try await withThrowingTaskGroup(of: Void.self) { group in
             for id in [UUID(), UUID()] {
                 group.addTask {
-                    try await fixture.keychain(id).with(Self.identity) { _ in
+                    try await fixture.keychain(id).with(Self.identity, teamID: "TEAM123") { _ in
                         bothIn.withLock { $0 += 1 }
                         while bothIn.withLock({ $0 }) < 2 { try await Task.sleep(for: .milliseconds(1)) }
                         #expect(Set(fixture.security.searchList).isSuperset(of: Self.users))

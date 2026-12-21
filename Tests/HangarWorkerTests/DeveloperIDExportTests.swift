@@ -80,6 +80,8 @@ import Testing
         /// `security` cannot say which keychains there are.
         var listFails = false
         var isUsed: Bool
+        /// The team the server is asked for when it is not.
+        var asksFor = "TEAM123"
     }
 
     /// The server's key does not leave the server when the Mac can sign by itself. What another export has borrowed
@@ -88,7 +90,7 @@ import Testing
         Own(testDescription: "the workflow's team", workflowTeam: "TEAM123", team: "TEAM123", isUsed: true),
         Own(testDescription: "another team", workflowTeam: "TEAM123", team: "OTHER456", isUsed: false),
         Own(testDescription: "the archive's team", archiveTeam: "OTHER456", team: "OTHER456", isUsed: true),
-        Own(testDescription: "not the archive's team", archiveTeam: "OTHER456", team: "TEAM123", isUsed: false),
+        Own(testDescription: "not the archive's team", archiveTeam: "OTHER456", team: "TEAM123", isUsed: false, asksFor: "OTHER456"),
         Own(testDescription: "another export's", workflowTeam: "TEAM123", team: "TEAM123", borrowed: true, isUsed: false),
         Own(testDescription: "nobody knows whose", workflowTeam: "TEAM123", team: "TEAM123", borrowed: true, listFails: true, isUsed: false),
     ])
@@ -106,7 +108,7 @@ import Testing
         let result = await fixture.export()
 
         #expect(result.status == .succeeded, "\(result)")
-        #expect(fixture.connection.developerIDRequests == (own.isUsed ? 0 : 1))
+        #expect(fixture.connection.developerIDRequests == (own.isUsed ? [] : [own.asksFor]))
         #expect(fixture.connection.logLines.contains("signing with \(name) from this Mac's keychain") == own.isUsed)
         #expect(fixture.security.listAtExport == [list])
         #expect(!fixture.security.commands.contains { $0.standardInput != nil })
@@ -172,7 +174,7 @@ import Testing
         var fixture = try Fixture()
         fixture.assignment.appStoreConnectKey?.issuerID = nil
         #expect(await fixture.export().status == .succeeded)
-        #expect(fixture.connection.developerIDRequests == 0)
+        #expect(fixture.connection.developerIDRequests.isEmpty)
         #expect(fixture.security.asked.isEmpty)
     }
 }

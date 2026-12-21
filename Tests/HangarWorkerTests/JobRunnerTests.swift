@@ -1077,7 +1077,7 @@ extension JobRunnerTests {
         fixture.assignment.workflow.actions = [action]
         let (outcome, _) = await fixture.runGuest(.success(JobProvisioning()))
         guard case .handOff = outcome else { Issue.record("expected a hand-off, got \(outcome)"); return }
-        #expect(fixture.connection.developerIDRequests == 0)
+        #expect(fixture.connection.developerIDRequests.isEmpty)
         #expect(!fixture.runner.commands.contains { $0.arguments.contains("-exportArchive") })
     }
 

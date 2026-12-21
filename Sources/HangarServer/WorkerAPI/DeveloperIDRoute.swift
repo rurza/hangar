@@ -8,10 +8,13 @@ extension HangarServerApp {
     /// for a Developer ID archive, and only while the export step runs, so not while the repository's own scripts do.
     /// A job token is refused: a VM's export runs on its host, and a guest never needs the certificate.
     ///
+    /// It has to be the certificate of the app's team: the one the workflow names, else the one in the optional
+    /// `JobDeveloperIDRequest`, which the worker read from the archive.
+    ///
     /// `409 developer_id_unavailable` is the one refusal the build's log should show as it is: the server has no
     /// certificate that can sign this app.
     func addDeveloperIDRoute(to worker: RouterGroup<HangarRequestContext>) {
-        worker.post("jobs/:id/developer-id") { _, context in
+        worker.post("jobs/:id/developer-id") { request, context in
             try context.requireMachineToken()
             let machine = try context.requireMachine()
             let job = try running(workerJob(context))
@@ -23,10 +26,14 @@ extension HangarServerApp {
                 throw APIError(code: "job_state_conflict", message: "Job \(job.id.uuidString) is not exporting.")
             }
             guard let workflow = try builds.workflow(buildID: job.buildID) else { throw IncompleteJob(jobID: job.id) }
-            guard let identity = try developerID.jobIdentity(teamID: workflow.teamID) else {
+            let body = try await request.body.collect(upTo: 4096)
+            let archive = body.readableBytes == 0
+                ? nil : try JSONCoding.decoder.decode(JobDeveloperIDRequest.self, from: Data(body.readableBytesView))
+            let teamID = workflow.teamID ?? archive?.teamID
+            guard let identity = try developerID.jobIdentity(teamID: teamID) else {
                 throw APIError(
                     code: "developer_id_unavailable",
-                    message: developerID.jobProblem(teamID: workflow.teamID)
+                    message: developerID.jobProblem(teamID: teamID)
                         ?? "no Developer ID certificate: import one in Settings › Signing")
             }
             context.logger.notice(

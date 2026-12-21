@@ -19,7 +19,7 @@ extension JobRunner {
             return try await export()
         }
         log("this Mac has no valid Developer ID certificate\(team.map { " for team \($0)" } ?? ""); asking Hangar for its own")
-        switch try await askForDeveloperID(jobID: assignment.job.id, log: log) {
+        switch try await askForDeveloperID(jobID: assignment.job.id, teamID: team, log: log) {
         case .unavailable(let reason):
             throw DeveloperIDProblem(description: reason)
         case .unsupported:
@@ -29,7 +29,7 @@ extension JobRunner {
             return try await ExportKeychain(
                 jobID: assignment.job.id, directory: layout.exportKeychainDirectory, runner: runner,
                 list: KeychainSearchList(runner: runner, clock: clock), log: log
-            ).with(identity) { certificate in
+            ).with(identity, teamID: team) { certificate in
                 log("signing with Hangar's Developer ID certificate (\(certificate)); it leaves this Mac when the export ends")
                 return try await export()
             }
@@ -44,8 +44,7 @@ extension JobRunner {
                 onLine: { _ in })
         }
         .first { identity in
-            SigningIdentityKind.developerID.includes(commonName: identity.name)
-                && (team.map { identity.name.hasSuffix("(\($0))") } ?? true)
+            SigningIdentityKind.developerID.includes(commonName: identity.name) && identity.isFor(team: team)
         }
     }
 
@@ -59,11 +58,13 @@ extension JobRunner {
     /// Asks again while the server cannot be reached, or does not know that this export runs, as long as an upload
     /// does: the app is already built. It lends only to an export that runs, and steps are reported at best effort, so
     /// each time it is told first.
-    private func askForDeveloperID(jobID: UUID, log: @escaping @Sendable (String) -> Void) async throws -> DeveloperIDAnswer {
+    private func askForDeveloperID(
+        jobID: UUID, teamID: String?, log: @escaping @Sendable (String) -> Void
+    ) async throws -> DeveloperIDAnswer {
         var delays = Self.uploadRetryDelays[...]
         while true {
             do {
-                return try await connection.developerID(jobID: jobID)
+                return try await connection.developerID(jobID: jobID, teamID: teamID)
             } catch {
                 try Task.checkCancellation()
                 let problem = "could not ask Hangar for its Developer ID certificate: \(ServerConnectionError.brief(error))"

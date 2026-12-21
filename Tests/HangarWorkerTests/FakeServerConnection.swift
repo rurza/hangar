@@ -29,7 +29,7 @@ final class FakeServerConnection: ServerConnection {
         var updates: [StepUpdate] = []
         var unreachableUploads: [String: Int] = [:]
         var developerIDAnswers: [Result<DeveloperIDAnswer, any Error>] = []
-        var developerIDRequests = 0
+        var developerIDRequests: [String?] = []
     }
 
     private let state: Mutex<State>
@@ -135,11 +135,12 @@ final class FakeServerConnection: ServerConnection {
         state.withLock { $0.developerIDAnswers = answers }
     }
 
-    var developerIDRequests: Int { state.withLock { $0.developerIDRequests } }
+    /// The team of each request for the Developer ID certificate.
+    var developerIDRequests: [String?] { state.withLock { $0.developerIDRequests } }
 
-    func developerID(jobID: UUID) async throws -> DeveloperIDAnswer {
+    func developerID(jobID: UUID, teamID: String?) async throws -> DeveloperIDAnswer {
         try state.withLock {
-            $0.developerIDRequests += 1
+            $0.developerIDRequests.append(teamID)
             return try $0.developerIDAnswers.isEmpty ? .unsupported : $0.developerIDAnswers.removeFirst().get()
         }
     }

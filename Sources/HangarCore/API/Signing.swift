@@ -109,6 +109,16 @@ public struct JobSigningIdentity: Codable, Equatable, Sendable, CustomStringConv
     public var debugDescription: String { "<identity>" }
 }
 
+/// `POST /api/v1/worker/jobs/{id}/developer-id`. An empty body is valid too.
+public struct JobDeveloperIDRequest: Codable, Equatable, Sendable {
+    /// The team the archive was signed for; the server goes by it when the workflow names none.
+    public var teamID: String?
+
+    public init(teamID: String?) {
+        self.teamID = teamID
+    }
+}
+
 /// An App Store Connect API key as the server holds it (Settings › App Store Connect): never a variable, so never in
 /// a job's environment. A `JobAssignment` carries it only to a worker that runs `xcodebuild` with it itself: the host
 /// Mac's xcodebuild steps, or a VM Mac's host-side export and upload. It never enters a VM guest.

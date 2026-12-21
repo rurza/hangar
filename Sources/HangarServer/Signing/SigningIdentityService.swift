@@ -80,7 +80,7 @@ public actor SigningIdentityService {
     }
 
     /// Why a job cannot sign with this identity right now; nil when it can. `teamID` is the team a Developer ID
-    /// export's workflow names; without one any team will do.
+    /// export signs for; without one any team will do.
     public nonisolated func jobProblem(teamID: String? = nil) -> String? {
         let info = try? repository.info()
         switch kind {

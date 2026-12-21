@@ -27,7 +27,8 @@ its role. TestFlight and App Store exports are not affected; those stay cloud-ma
    right team, the export uses it as before and the server's key never leaves the server.
 4. **Asked for at the export, not sent with the job.** The worker asks when the export starts, after the
    app was built. The server answers only the Mac the job is assigned to, only for a Developer ID
-   archive, and only while its export step runs. A VM guest can never get it: its job token is refused,
+   archive, and only while its export step runs. The certificate has to be the team's that the workflow names, or
+   else the one the worker found in the archive. A VM guest can never get it: its job token is refused,
    and the export runs on the host.
 5. **The key cannot be taken out of the temporary keychain**, and only Apple's signing tools may use it
    without asking. The keychain has a random password that exists only in the worker's memory. It is added

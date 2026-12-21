@@ -14,8 +14,8 @@ public protocol ServerConnection: Sendable {
     func uploadArtifact(jobID: UUID, name: String, fileURL: URL) async throws
     func finish(jobID: UUID, _ result: JobResult) async throws
     /// Asks for the owner's Developer ID certificate, for the export this Mac is running (`POST
-    /// jobs/{id}/developer-id`). Refused to a VM's job token.
-    func developerID(jobID: UUID) async throws -> DeveloperIDAnswer
+    /// jobs/{id}/developer-id`), which signs for `teamID` (nil: not known). Refused to a VM's job token.
+    func developerID(jobID: UUID, teamID: String?) async throws -> DeveloperIDAnswer
     /// Answers a `keychainExport` the server handed out (`POST keychain-exports/{id}`).
     func keychainExport(id: UUID, _ upload: KeychainExportUpload) async throws
 }
@@ -137,9 +137,11 @@ public struct HTTPServerConnection: ServerConnection, JobTokenIssuing {
         _ = try await send("POST", "jobs/\(jobID.uuidString)/finish", body: result)
     }
 
-    public func developerID(jobID: UUID) async throws -> DeveloperIDAnswer {
+    public func developerID(jobID: UUID, teamID: String?) async throws -> DeveloperIDAnswer {
         let path = "jobs/\(jobID.uuidString)/developer-id"
-        let request = request("POST", path)
+        var request = request("POST", path)
+        request.httpBody = try JSONCoding.encoder.encode(JobDeveloperIDRequest(teamID: teamID))
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, response) = try await Self.retryingLostConnection { try await session.data(for: request) }
         guard let http = response as? HTTPURLResponse else { throw ServerConnectionError.notHTTP(path: path) }
         return try Self.developerIDAnswer(status: http.statusCode, body: data, path: path)

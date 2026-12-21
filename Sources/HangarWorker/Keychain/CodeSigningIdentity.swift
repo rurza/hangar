@@ -7,6 +7,9 @@ struct CodeSigningIdentity: Equatable, Sendable {
     var hash: String
     var name: String
 
+    /// Whether it signs for `team`, which a distribution certificate's name ends with; any will do for nil.
+    func isFor(team: String?) -> Bool { team.map { name.hasSuffix("(\($0))") } ?? true }
+
     static func parse(_ output: String) -> [CodeSigningIdentity] {
         output.split(separator: "\n").compactMap { line in
             line.firstMatch(of: /\)\s+([0-9A-Fa-f]{40})\s+"(.+)"/).map { CodeSigningIdentity(hash: String($0.1), name: String($0.2)) }

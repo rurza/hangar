@@ -35,13 +35,14 @@ public struct ExportKeychain: Sendable {
         self.log = log
     }
 
-    /// Runs `body`, which gets the certificate's name, while Xcode can find the certificate.
+    /// Runs `body`, which gets the certificate's name, while Xcode can find the certificate. `teamID` is the team the
+    /// app is signed for, nil when it is not known.
     func with<Value: Sendable>(
-        _ identity: JobSigningIdentity, _ body: (_ certificate: String) async throws -> Value
+        _ identity: JobSigningIdentity, teamID: String?, _ body: (_ certificate: String) async throws -> Value
     ) async throws -> Value {
         let result: Result<Value, any Error>
         do {
-            result = .success(try await body(try await install(identity)))
+            result = .success(try await body(try await install(identity, teamID: teamID)))
         } catch {
             result = .failure(error)
         }
@@ -50,7 +51,7 @@ public struct ExportKeychain: Sendable {
         return try result.get()
     }
 
-    private func install(_ identity: JobSigningIdentity) async throws -> String {
+    private func install(_ identity: JobSigningIdentity, teamID: String?) async throws -> String {
         do {
             try FileManager.default.createDirectory(
                 atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -58,7 +59,7 @@ public struct ExportKeychain: Sendable {
             try await IdentityImport.run(
                 p12: identity.p12, password: identity.password, into: keychain, directory: directory, runner: runner)
             try await list.append(keychain.path)
-            return try await certificate()
+            return try await certificate(teamID: teamID)
         } catch let error as CancellationError {
             throw error
         } catch {
@@ -68,7 +69,8 @@ public struct ExportKeychain: Sendable {
 
     /// The name of the certificate, once macOS accepts it for signing. Asked after the keychain is on the search list:
     /// that is where macOS finds the certificate that issued it, on a Mac that has none of Apple's.
-    private func certificate() async throws -> String {
+    /// One of another team is refused here: Xcode would only say that it found none.
+    private func certificate(teamID: String?) async throws -> String {
         let outcome = try await runner.run(
             ProcessCommand(
                 executable: "/usr/bin/security", arguments: CodeSigningIdentity.findArguments(in: [keychain.path]),
@@ -79,6 +81,9 @@ public struct ExportKeychain: Sendable {
                 .first(where: { SigningIdentityKind.developerID.includes(commonName: $0.name) })
         else {
             throw Failure(reason: "macOS does not accept it for signing. It may be revoked; check it in Settings › Signing")
+        }
+        if let teamID, !found.isFor(team: teamID) {
+            throw Failure(reason: "“\(found.name)” is not for the app's team, \(teamID)")
         }
         return found.name
     }
