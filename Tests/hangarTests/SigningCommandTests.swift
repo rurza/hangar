@@ -67,14 +67,14 @@ private typealias H = CLIHarness
     /// else lists them all.
     @Test func keychainChoosesOneIdentityOrListsThem() throws {
         let utc = TimeZone(identifier: "UTC")!
-        let only = try Signing.Import.choose(nil, from: [Self.identities[0]], timeZone: utc)
+        let only = try IdentitySource.choose(nil, from: [Self.identities[0]], kind: .development, timeZone: utc)
         #expect(only.teamID == "YL78V8PY6H")
-        #expect(try Signing.Import.choose("38bf7b", from: Self.identities, timeZone: utc).teamID == "YL78V8PY6H")
-        #expect(try Signing.Import.choose("UW59D26V9C", from: Self.identities, timeZone: utc).teamID == "UW59D26V9C")
-        #expect(try Signing.Import.choose("3XJK", from: Self.identities, timeZone: utc).teamID == "UW59D26V9C")
-        #expect(throws: CLIError.self) { try Signing.Import.choose(nil, from: Self.identities, timeZone: utc) }
-        #expect(throws: CLIError.self) { try Signing.Import.choose("nothing", from: Self.identities, timeZone: utc) }
-        #expect(throws: CLIError.self) { try Signing.Import.choose(nil, from: [], timeZone: utc) }
+        #expect(try IdentitySource.choose("38bf7b", from: Self.identities, kind: .development, timeZone: utc).teamID == "YL78V8PY6H")
+        #expect(try IdentitySource.choose("UW59D26V9C", from: Self.identities, kind: .development, timeZone: utc).teamID == "UW59D26V9C")
+        #expect(try IdentitySource.choose("3XJK", from: Self.identities, kind: .development, timeZone: utc).teamID == "UW59D26V9C")
+        #expect(throws: CLIError.self) { try IdentitySource.choose(nil, from: Self.identities, kind: .development, timeZone: utc) }
+        #expect(throws: CLIError.self) { try IdentitySource.choose("nothing", from: Self.identities, kind: .development, timeZone: utc) }
+        #expect(throws: CLIError.self) { try IdentitySource.choose(nil, from: [], kind: .development, timeZone: utc) }
     }
 
     @Test func keychainAndAFileAreExclusive() async throws {
@@ -83,6 +83,38 @@ private typealias H = CLIHarness
         #expect(both.requests.isEmpty)
         let neither = await H(responses: []).run(["signing", "import"])
         #expect(neither.exitCode != 0)
+    }
+
+    static let developerID = SigningStatus(
+        state: .expired,
+        identity: SigningIdentityInfo(
+            name: "Developer ID Application: Acme Ltd (TEAM123456)", teamID: "TEAM123456", serialNumber: "7C",
+            expiresAt: H.t0, createdAt: H.t0, origin: .imported),
+        canCreate: false)
+
+    /// Each command goes to the Developer ID certificate and never to the one for VM builds, whose copy `remove` would
+    /// delete, and what it says never offers to create or renew one.
+    @Test func developerIDCommandsLeaveTheVMBuildsCertificateAlone() async throws {
+        let shown = await H(responses: [try H.json(Self.developerID)]).run(["signing", "developer-id"])
+        #expect(shown.exitCode == 0)
+        #expect(shown.requests.map(\.path) == ["GET /api/v1/signing/developer-id"])
+        #expect(shown.out.contains("Acme Ltd") && shown.out.contains("Remove this one and import a new one"))
+        #expect(!shown.out.contains("signing create"))
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("id-\(UUID().uuidString).p12")
+        try Data("p12-bytes".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let imported = await H(responses: [try H.json(Self.developerID, status: 201)], environment: ["HANGAR_P12_PASSWORD": "pw"])
+            .run(["signing", "developer-id", "import", file.path])
+        #expect(imported.requests.map(\.path) == ["POST /api/v1/signing/developer-id/import"])
+        #expect(try imported.bodies(ImportSigningIdentityRequest.self) == [ImportSigningIdentityRequest(p12: Data("p12-bytes".utf8), password: "pw")])
+
+        let refused = await H().run(["signing", "developer-id", "remove"])
+        #expect(refused.exitCode == 1 && refused.requests.isEmpty)
+        #expect(refused.err.contains("only on Macs with their own"))
+        let none = SigningStatus(state: .none, identity: nil, canCreate: false)
+        let removed = await H(responses: [try H.json(none)]).run(["signing", "developer-id", "remove", "--yes"])
+        #expect(removed.requests.map(\.path) == ["DELETE /api/v1/signing/developer-id"])
     }
 
     /// On a terminal the password is asked for by name and ends at Return; stdin is not read to its end.
@@ -99,4 +131,9 @@ private typealias H = CLIHarness
         #expect(result.err.contains("Password for hangar-dev.p12: "))
         #expect(try result.bodies(ImportSigningIdentityRequest.self).map(\.password) == ["typed"])
     }
+}
+
+extension URLRequest {
+    /// "GET /api/v1/signing"
+    fileprivate var path: String { "\(httpMethod ?? "GET") \(url?.path ?? "")" }
 }
