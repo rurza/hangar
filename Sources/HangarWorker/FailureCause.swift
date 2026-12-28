@@ -61,12 +61,16 @@ struct FailureCause: Sendable {
 
     /// "You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license' …", "Agreeing to the
     /// Xcode and Apple SDKs license requires admin privileges, please run “sudo xcodebuild -license” …", and "A required
-    /// plugin failed to load. … try running 'xcodebuild -runFirstLaunch'."
+    /// plugin failed to load. … try running 'xcodebuild -runFirstLaunch'." Only these, from the start of the line: a
+    /// script may echo or mention the same commands, and that must not hide a compiler's error.
     static func xcodeProblem(_ line: String) -> String? {
-        if line.contains("xcodebuild -license") || line.contains("not agreed to the Xcode license") {
+        let message = line.trimmingPrefix(#/(xcrun: |xcodebuild: )?error: /#)
+        if message.contains("xcodebuild -license"),
+            message.prefixMatch(of: #/You have not agreed to the Xcode license|Agreeing to the Xcode.{0,40} license requires admin privileges/#) != nil
+        {
             return "the license of this Mac's Xcode is not accepted: run `sudo xcodebuild -license accept` there, then build again"
         }
-        if line.contains("-runFirstLaunch"), !line.contains("Succeeded with") {
+        if message.hasPrefix("A required plugin failed to load."), message.contains("xcodebuild -runFirstLaunch") {
             return "this Mac's Xcode needs its first launch: run `sudo xcodebuild -runFirstLaunch` there, then build again"
         }
         return nil

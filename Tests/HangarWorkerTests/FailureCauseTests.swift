@@ -42,6 +42,16 @@ import Testing
         #expect(cause?.contains(what) == true && cause?.contains("run `sudo xcodebuild -") == true, "\(cause ?? "none")")
     }
 
+    /// A script that prints or runs the same commands says nothing about the Mac's Xcode.
+    @Test(arguments: [
+        "+ sudo xcodebuild -license accept", "$ xcodebuild -runFirstLaunch", "echo \"You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license'\"",
+        "Hint: run `sudo xcodebuild -license accept` after an update", "Succeeded with -runFirstLaunch, now checking for any new components.",
+    ])
+    func aMentionOfTheCommandsDoesNotHideTheError(line: String) {
+        #expect(Self.cause([line, "File.swift:1:2: error: first", line]) == "File.swift:1:2: error: first")
+        #expect(FailureCause.xcodeProblem(line) == nil)
+    }
+
     @Test func failedBuildCommandIsACandidate() {
         #expect(Self.cause([
             "The following build commands failed:",
