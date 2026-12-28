@@ -39,6 +39,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
             var loopConfiguration = configuration
             var vmDoctor: VMDoctor?
             var slotPool: VMSlotPool?
+            var imageKeeper: VMImageKeeper?
             let jobRunner: any JobRunning
             if let settings = configuration.vm, VMDataVolume.holds(settings.storage), !(await VMDataVolume.waitForStorage()) {
                 logger.error("the encrypted \(VMDataVolume.name) volume is still locked; run `sudo hangar-worker vm setup`, which unlocks it and restarts the worker")
@@ -55,18 +56,19 @@ struct HangarWorkerCommand: AsyncParsableCommand {
                     logger.error("could not create the key for VM guests: \(error)")
                 }
                 let identity = VMIdentityStore(dataDirectory: configuration.dataDirectory)
-                let doctor = VMDoctor(host: host, identity: identity)
+                var doctor = VMDoctor(host: host, identity: identity)
                 let pool = VMSlotPool(count: settings.slots)
+                let keeper = VMImageKeeper(host: host, pool: pool, doctor: doctor)
+                doctor.imageBuild = { keeper.info }
+                doctor.heldSlots = { pool.maintenanceCount }
+                imageKeeper = keeper
                 slotPool = pool
                 vmDoctor = doctor
                 loopConfiguration.maxConcurrentJobs = settings.slots
                 jobRunner = VMJobRunner(
                     host: host, connection: connection, serverURL: configuration.serverURL, identity: identity, slots: pool,
                     workerBinary: Bundle.main.executablePath ?? CommandLine.arguments[0],
-                    readiness: { doctor.readinessProblem() })
-                if doctor.readinessProblem() == nil {
-                    Task { await VMMaintenance.prepareSlots(host: host, pool: pool) { logger.info("\($0)") } }
-                }
+                    readiness: { [doctor] in doctor.readinessProblem() })
                 logger.info("VM builds on", metadata: [
                     "storage": "\(settings.storage)", "slots": "\(settings.slots)",
                     "ready": "\(doctor.readinessProblem() ?? "yes")",
@@ -87,7 +89,8 @@ struct HangarWorkerCommand: AsyncParsableCommand {
                 doctor: HangarWorker.Doctor(
                     runner: runner, locator: locator, dataDirectory: work, vm: vmDoctor,
                     diskUsage: { sweeper.usage }),
-                jobRunner: jobRunner, sweeper: sweeper, keychain: LoginKeychainIdentities())
+                jobRunner: jobRunner, sweeper: sweeper, keychain: LoginKeychainIdentities(),
+                imageKeeper: imageKeeper)
             logger.info("worker started", metadata: [
                 "server": "\(configuration.serverURL)", "version": "\(JobRunner.workerVersion)", "work": "\(work)",
                 "builds": "\(configuration.vm == nil ? "local" : "vm")",

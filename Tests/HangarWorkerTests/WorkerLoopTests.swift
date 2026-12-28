@@ -212,7 +212,7 @@ private final class FakeUpdater: WorkerUpdating {
     fileprivate static func loop(
         connection: some ServerConnection, runner: some JobRunning, clock: ManualClock, dataDirectory: String,
         maxConcurrentJobs: Int = 1, temporaryRoot: String? = nil, updater: FakeUpdater = FakeUpdater(),
-        workDirectory: String? = nil
+        workDirectory: String? = nil, imageKeeper: VMImageKeeper? = nil
     ) -> WorkerLoop {
         let processes = DoctorTests.scriptedRunner()
         return WorkerLoop(
@@ -223,7 +223,7 @@ private final class FakeUpdater: WorkerUpdating {
             doctor: DoctorTests.doctor(processes),
             jobRunner: runner, clock: clock,
             // Never the real per-user hangar-jobs: a live worker on this Mac keeps its jobs' TMPDIRs there.
-            temporaryRoot: temporaryRoot ?? dataDirectory + "-tmp", updater: updater)
+            temporaryRoot: temporaryRoot ?? dataDirectory + "-tmp", updater: updater, imageKeeper: imageKeeper)
     }
 
     /// Polls (in real time, briefly) until `condition` holds; the suite's time limit bounds a condition that never does.
@@ -443,6 +443,39 @@ private final class FakeUpdater: WorkerUpdating {
         await Self.eventually { connection.nextJobCalls == 2 }
         task.cancel()
         await task.value
+    }
+
+    /// Saving a slot's state stands for any work of the keeper: a re-exec would kill its VM, a stop has to end it.
+    @Test func anUpdateWaitsForTheImageKeeperAndAStopEndsIt() async throws {
+        let fixture = try VMFixture()
+        defer { fixture.cleanUp() }
+        let pool = VMSlotPool(count: 1)
+        let ended = Mutex(false)
+        let keeper = VMImageKeeper(host: fixture.host(FakeEngine()), pool: pool, work: VMImageKeeper.Work(
+            findXcode: { nil }, fingerprint: { _ in nil }, build: { _, _ in throw CancellationError() },
+            saveState: { _, _, _ in
+                defer { ended.withLock { $0 = true } }
+                try await Task.sleep(for: .seconds(3600))
+            },
+            freeGB: { 500 }, problem: { nil }))
+        let update = HeartbeatResponse(workerUpdate: WorkerUpdate(sha256: String(repeating: "e", count: 64)))
+        let connection = ScriptedConnection(heartbeatResponses: [HeartbeatResponse(), update])
+        let updater = FakeUpdater()
+        let clock = ManualClock()
+        let directory = Self.dataDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let loop = Self.loop(
+            connection: connection, runner: BlockingJobRunner(), clock: clock, dataDirectory: directory, updater: updater,
+            imageKeeper: keeper)
+        let task = Task { await loop.run() }
+        await Self.eventually { pool.maintenanceCount == 1 && clock.sleeperCount == 1 }
+        clock.advance(by: .seconds(30))
+        await Self.eventually { connection.heartbeats.count >= 2 }
+        await Self.settle()
+        #expect(updater.installed.isEmpty)
+        await loop.stop(reason: "stopped")
+        await task.value
+        #expect(ended.withLock { $0 } && pool.freeCount == 1)
     }
 
     @Test func sweepsJobDirectoriesLeftByACrashBeforeTheFirstHeartbeat() async throws {

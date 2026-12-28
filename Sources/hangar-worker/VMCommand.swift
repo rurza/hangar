@@ -123,7 +123,9 @@ struct VMCommand: AsyncParsableCommand {
 
         func run() async throws {
             let settings = location.settings()
-            let doctor = VMDoctor(host: VMHost(settings: settings), identity: VMIdentityStore(dataDirectory: location.dataDirectory()))
+            let host = VMHost(settings: settings)
+            var doctor = VMDoctor(host: host, identity: VMIdentityStore(dataDirectory: location.dataDirectory()))
+            doctor.imageBuild = { VMImageKeeper.recorded(host: host) }
             let encoder = JSONCoding.encoder
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(doctor.report(runningJobs: 0))
@@ -201,13 +203,19 @@ struct VMCommand: AsyncParsableCommand {
                 let from = from ?? VMSetupFacts.newestBaseImage(in: host.images().map(\.metadata))?.name
                     ?? "vanilla-" + VMSetup.defaultGuestMacOS
                 let xcode = xcode ?? VMSetupXcode.find()?.path ?? "/Applications/Xcode.app"
-                let partialName = name ?? ((try? VMImageBuilder.xcodeVersion(at: xcode)).map { "xcode-\($0.version)" } ?? "")
+                let partialName = name ?? ((try? VMImageBuilder.xcodeVersion(at: xcode)).map {
+                    VMImageBuilder.defaultName(version: $0.version, build: $0.build, storage: host.storage)
+                } ?? "")
+                // The worker may be building it by itself: an interrupt here must not delete what it assembles.
+                guard !VMPartialLock.heldPartials(in: host.storage).contains(partialName) else {
+                    throw VMCommand.fail("\(VMImageBuildError.beingBuilt(partialName))")
+                }
                 let signals = VMCommand.removeOnInterrupt(host.storage.partialImage(partialName).path)
                 defer { signals.forEach { $0.cancel() } }
                 let image: VMImage
                 do {
                     image = try await builder.build(
-                        from: from, xcodePath: xcode, name: name, platforms: platforms,
+                        from: from, xcodePath: xcode, name: name ?? partialName, platforms: platforms,
                         diskGB: diskGB, homebrew: homebrew, metalToolchain: metalToolchain)
                 } catch {
                     throw VMCommand.fail("\(error)")

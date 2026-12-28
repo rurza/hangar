@@ -46,7 +46,10 @@ public struct LiveWorkerUpdater: WorkerUpdating {
 /// the server assigned meanwhile stays assigned there, and goes to the worker's next run (once a heartbeat no longer
 /// lists it, if the poll had already been handed it).
 ///
-/// A worker update only re-executes while nothing runs and no poll is in flight: polling pauses while the update
+/// A VM image build (`VMImageKeeper`) runs beside the jobs. A stop cancels it at once, and `run()` waits for its VM and
+/// its files to go.
+///
+/// A worker update only re-executes while nothing runs, no image is being built and no poll is in flight: polling pauses while the update
 /// downloads, the poll in flight is cancelled and waited for, and a job it still brought back is run instead (the
 /// update is then dropped until the next heartbeat offers it again).
 ///
@@ -93,13 +96,17 @@ public actor WorkerLoop {
     private let keychain: (any KeychainIdentitySource)?
     /// The export the server asked for that is running (macOS may be asking on this Mac): one at a time.
     private var exportingKeychainID: UUID?
+    /// Builds the VM image for a new Xcode and saves slot states while the worker runs; nil on a host-build Mac.
+    private let imageKeeper: VMImageKeeper?
+    private var imageKeeperTask: Task<Void, Never>?
 
     public init(
         configuration: WorkerConfiguration, connection: any ServerConnection, doctor: Doctor, jobRunner: any JobRunning,
         clock: any Clock<Duration> = ContinuousClock(), temporaryRoot: String? = nil,
         updater: any WorkerUpdating = LiveWorkerUpdater(), sweeper: DiskSweeper? = nil,
-        keychain: (any KeychainIdentitySource)? = nil
+        keychain: (any KeychainIdentitySource)? = nil, imageKeeper: VMImageKeeper? = nil
     ) {
+        self.imageKeeper = imageKeeper
         self.keychain = keychain
         self.sweeper = sweeper
         self.updater = updater
@@ -115,11 +122,15 @@ public actor WorkerLoop {
     /// ended.
     public func run() async {
         prepareDataDirectory()
+        if let imageKeeper, stopReason == nil { imageKeeperTask = Task { await imageKeeper.run() } }
         await withTaskGroup(of: Void.self) { group in
             // The heartbeat keeps reporting the jobs that are winding down; it ends with the pull loop.
             group.addTask { await self.heartbeatLoop() }
             if sweeper != nil { group.addTask { await self.sweepLoop() } }
             await pullLoop()
+            // An image build stops its VM and deletes what it assembled; the heartbeat goes on until then.
+            imageKeeperTask?.cancel()
+            await imageKeeperTask?.value
             group.cancelAll()
         }
     }
@@ -134,6 +145,7 @@ public actor WorkerLoop {
         jobs.stopAll(reason: reason)
         pollTask?.cancel()
         pauseTask?.cancel()
+        imageKeeperTask?.cancel()
         resumeAll(&updateWaiters)
     }
 
@@ -252,6 +264,7 @@ public actor WorkerLoop {
                 let response = try await connection.heartbeat(HeartbeatRequest(report: report))
                 backoff.reset()
                 jobs.cancel(response.cancelJobIDs)
+                imageKeeper?.heard(paused: response.paused ?? false)
                 if let needed = response.xcodesNeeded { xcodesNeeded = needed }
                 if let update = response.workerUpdate { Task { await self.applyUpdate(update) } }
                 if let request = response.keychainExport { startKeychainExport(request) }
@@ -362,7 +375,7 @@ public actor WorkerLoop {
     /// running, or that a poll brings back while the update is under way, keeps this binary: the restart would forget
     /// the job.
     private func applyUpdate(_ update: WorkerUpdate) async {
-        guard !updating, stopReason == nil, jobs.runningIDs.isEmpty else { return }
+        guard !updating, stopReason == nil, jobs.runningIDs.isEmpty, imageKeeper?.isBusy != true else { return }
         guard update.sha256 != WorkerSelfUpdate.executableSHA256 else { return }
         if let holdoff = updateHoldoff, holdoff.sha256 == update.sha256, ContinuousClock.now < holdoff.until { return }
         updating = true
@@ -377,6 +390,12 @@ public actor WorkerLoop {
                 logger.info("not updating hangar-worker: a job started meanwhile")
                 return
             }
+            // An image build is work like a job's: the update waits for it, and none starts while the binary changes.
+            guard imageKeeper?.beginUpdate() ?? true else {
+                logger.info("not updating hangar-worker: it is building a VM image")
+                return
+            }
+            defer { imageKeeper?.endUpdate() }
             try updater.install(data, sha256: update.sha256)
         } catch {
             updateHoldoff = (update.sha256, ContinuousClock.now.advanced(by: .seconds(300)))

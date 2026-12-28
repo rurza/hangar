@@ -478,6 +478,33 @@ struct ImmediateClock: Clock {
         #expect(engine.machines.prefix(3).map { $0.calls.first } == [.start, .start, .start])
     }
 
+    /// One slot, held by an image build for longer than a job waits for a busy one. The build ends with a newer image,
+    /// and the sweep takes the old one before the job gets the slot.
+    @Test func aJobWaitsOutAnImageBuildAndRunsInTheImageThereIsThen() async throws {
+        let setup = try Setup(saved: false, script: Self.succeeding)
+        defer { setup.fixture.cleanUp() }
+        let slot = try #require(setup.pool.acquireForMaintenance())
+        var launcher = VMLauncher(host: setup.fixture.host(setup.engine, runner: setup.runner))
+        launcher.pollInterval = .milliseconds(10)
+        launcher.host.clock = ImmediateClock()
+        var jobRunner = VMJobRunner(
+            launcher: launcher, connection: setup.connection, serverURL: URL(string: "http://mini:8787")!,
+            identity: setup.identity, slots: setup.pool, workerBinary: "/bin/true", sessions: setup.launcher,
+            cancelGrace: .seconds(1))
+        jobRunner.slotWait = .milliseconds(1)
+        let running = Task { [jobRunner] in
+            await jobRunner.run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        try setup.fixture.addImage("xcode-27.3", xcode: "27.3", build: "17D50")
+        try FileManager.default.removeItem(atPath: setup.fixture.storage.image("xcode-27.2").path)
+        setup.pool.release(slot)
+        let result = await running.value
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(setup.engine.machines.first?.calls.first == .start)
+        #expect(setup.pool.freeCount == 1)
+    }
+
     @Test func slotsAreTakenLowestFirstAndGivenBack() {
         let pool = VMSlotPool(count: 2)
         #expect(pool.acquire() == 0)
@@ -508,6 +535,16 @@ struct ImmediateClock: Clock {
         #expect(report.networkFilter && report.problem == nil)
         #expect(report.images == [VMImageInfo(name: "xcode-27.2", macOS: "26.6.2 (25G83)", xcode: "27.2", xcodeBuild: "17C52", simulatorRuntimes: ["iOS 27.2"])])
         #expect(doctor.report(runningJobs: 1).freeSlots == 0)
+
+        // The worker's image build holds the slot; the checklist row tells an older server's page.
+        doctor.imageBuild = { VMImageBuildInfo(state: "failed", xcode: "27.3", error: "no space") }
+        doctor.heldSlots = { 1 }
+        report = doctor.report(runningJobs: 0)
+        #expect(report.slots == 1 && report.freeSlots == 0 && report.heldSlots == 1 && report.problem == nil)
+        #expect(report.imageBuild?.error == "no space")
+        #expect(report.checks.first { $0.id == "imageBuild" }?.detail == "no space")
+        doctor.imageBuild = { nil }
+        doctor.heldSlots = { 0 }
 
         doctor.networkFilterProblem = { "the VM network filter is not installed" }
         report = doctor.report(runningJobs: 0)
