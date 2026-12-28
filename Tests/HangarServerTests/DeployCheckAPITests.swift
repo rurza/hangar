@@ -199,8 +199,9 @@ private struct DescriptionASC: AppStoreConnectClient {
             DeployRequest(app: "legilo", workflow: "testflight", ref: "main", machine: "mini"))
         try await fixture.server.scheduler.tick()
         let jobs = try build.jobs.map { try #require(try fixture.server.builds.job(id: $0.id)) }
-        // One slot: the first job is handed to the mini, the second is next there. The idle max never gets one.
-        #expect(jobs.map(\.status) == [.assigned, .queued])
+        // One slot: one job is handed to the mini, the other is next there (they were created at the same moment, so
+        // either may be first). The idle max never gets one.
+        #expect(Set(jobs.map(\.status)) == [.assigned, .queued])
         #expect(jobs.allSatisfy { $0.machineID == mini.id && $0.queueNote == nil })
     }
 
