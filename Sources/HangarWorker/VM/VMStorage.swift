@@ -95,9 +95,15 @@ public final class VMPartialLock: @unchecked Sendable {
         path = partial + "/" + Self.fileName
         descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw VMStorageError.unreadable(path) }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            close(descriptor)
-            throw VMStorageError.unreadable(path)
+        // Tried for a moment: `isHeld`, asked by a job or a heartbeat, takes the lock for an instant to look.
+        var tries = 0
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            tries += 1
+            guard tries < 5 else {
+                close(descriptor)
+                throw VMStorageError.unreadable(path)
+            }
+            usleep(20_000)
         }
     }
 
@@ -112,17 +118,24 @@ public final class VMPartialLock: @unchecked Sendable {
 
     deinit { release() }
 
+    /// The names of the images being assembled right now, by this process or another.
+    public static func heldPartials(in storage: VMStorage) -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: storage.images)) ?? []
+        return names.filter { $0.hasPrefix(VMStorage.partialPrefix) && isHeld(storage.images + "/" + $0) }
+            .map { String($0.dropFirst(VMStorage.partialPrefix.count)) }.sorted()
+    }
+
+    static func isHeld(_ partial: String) -> Bool {
+        let descriptor = open(partial + "/" + fileName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        return flock(descriptor, LOCK_SH | LOCK_NB) != 0
+    }
+
     /// A partial whose lock no process holds; one without a lock file (from an older worker, or the instant before
     /// its rename) once nothing in it has changed for a day.
     public static func isAbandoned(_ partial: String, now: Date) -> Bool {
-        let lock = partial + "/" + fileName
-        let descriptor = open(lock, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-        if descriptor >= 0 {
-            defer { close(descriptor) }
-            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
-            flock(descriptor, LOCK_UN)
-            return true
-        }
+        if FileManager.default.fileExists(atPath: partial + "/" + fileName) { return !isHeld(partial) }
         guard let modified = DiskSweepPlan.lastModified(tree: partial) else { return false }
         return now.timeIntervalSince(modified) > DiskSweepPlan.temporaryMaxAge
     }

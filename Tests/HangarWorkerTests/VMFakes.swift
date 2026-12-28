@@ -247,6 +247,25 @@ struct VMFixture {
             leasesFile: leases, screenIsLocked: screenIsLocked)
     }
 
+    /// Another image, a copy of xcode-27.2 with metadata of its own; `buildUser` nil makes a base image.
+    @discardableResult
+    func addImage(
+        _ name: String, xcode: String?, build: String?, buildUser: String? = "builder", created: TimeInterval = 100
+    ) throws -> VMImage {
+        let directory = storage.image(name)
+        try FileManager.default.createDirectory(atPath: directory.path, withIntermediateDirectories: true)
+        let original = storage.image("xcode-27.2")
+        for (from, to) in [(original.disk, directory.disk), (original.nvram, directory.nvram), (original.config, directory.config)] {
+            try FileManager.default.copyItem(atPath: from, toPath: to)
+        }
+        try VMBundleFile.write(
+            VMImageMetadata(
+                name: name, macOS: "26.6.2 (25G83)", xcode: xcode, xcodeBuild: build, source: "vanilla-26.6.2",
+                createdAt: Date(timeIntervalSince1970: created), buildUser: buildUser),
+            to: directory.metadata)
+        return try VMImage(directory: directory)
+    }
+
     func image() throws -> VMImage { try VMImage(directory: storage.image("xcode-27.2")) }
 
     /// Writes a saved state for `slot` as `prepareSlot` would.

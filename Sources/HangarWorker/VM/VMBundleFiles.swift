@@ -65,11 +65,18 @@ public struct VMImageMetadata: Codable, Equatable, Sendable {
     public var createdAt: Date
     /// The user jobs run as; nil for a vanilla import, which is not a job image.
     public var buildUser: String?
+    /// What `vm image build` was asked to install beyond Xcode, which the worker repeats when it builds the image for
+    /// the next Xcode; nil for an image from before this was recorded.
+    public var homebrew: Bool?
+    public var metalToolchain: Bool?
 
     public init(
         id: UUID = UUID(), name: String, macOS: String = "", xcode: String? = nil, xcodeBuild: String? = nil,
-        simulatorRuntimes: [String] = [], source: String, createdAt: Date, buildUser: String? = nil
+        simulatorRuntimes: [String] = [], source: String, createdAt: Date, buildUser: String? = nil,
+        homebrew: Bool? = nil, metalToolchain: Bool? = nil
     ) {
+        self.homebrew = homebrew
+        self.metalToolchain = metalToolchain
         self.id = id
         self.name = name
         self.macOS = macOS
@@ -87,6 +94,11 @@ public struct VMImageMetadata: Codable, Equatable, Sendable {
 
     /// A job image has a build user; a vanilla import is only a base to build one from.
     public var isJobImage: Bool { buildUser != nil }
+
+    /// A job image made from this Xcode: the same build, or the same version when the image has no build.
+    public func isMade(from xcode: VMSetupXcode) -> Bool {
+        isJobImage && (xcodeBuild.map { $0 == xcode.build } ?? (self.xcode == xcode.version))
+    }
 }
 
 /// A slot's `slot.json`: the identity its state was saved with. A restore needs exactly this configuration.

@@ -8,6 +8,10 @@ public enum VMImageBuildError: Error, Equatable, CustomStringConvertible {
     case exists(String)
     case lowDisk(freeGB: Int, floorGB: Int)
     case guestDidNotShutDown
+    /// Another process, or the worker, assembles an image of this name right now.
+    case beingBuilt(String)
+    /// The Xcode was replaced while it was copied, so the copy may be half of each.
+    case xcodeChanged(String)
 
     public var description: String {
         switch self {
@@ -15,6 +19,8 @@ public enum VMImageBuildError: Error, Equatable, CustomStringConvertible {
         case .xcodeUnreadable(let path): "\(path) is not an Xcode (no version in Contents/version.plist)"
         case .exists(let name): "there is already an image named \(name); remove it first (`\(WorkerCommandLine.current().asWorker("vm", "image", "remove", name))`)"
         case .lowDisk(let free, let floor): "stopped: only \(free) GB free on the VM storage volume (the floor is \(floor) GB)"
+        case .beingBuilt(let name): "\(name) is being built right now (the worker builds an image for a new Xcode by itself; see Machines)"
+        case .xcodeChanged(let path): "\(path) was replaced while it was copied"
         case .guestDidNotShutDown: "the VM did not shut down within 3 minutes"
         }
     }
@@ -51,6 +57,16 @@ public struct VMImageBuilder: Sendable {
     /// The default size of a job image's disk. Clones share blocks with the image, so only what a job writes costs space.
     public static let defaultDiskGB = 120
 
+    /// "xcode-27.3", or "xcode-27.3-17D50" when there is an image of another build of 27.3 (the App Store or a beta
+    /// brings a new build under the same version). The sweep removes the older one later.
+    public static func defaultName(version: String, build: String, storage: VMStorage) -> String {
+        let name = "xcode-\(version)"
+        guard let there = try? VMBundleFile.read(VMImageMetadata.self, at: storage.image(name).metadata),
+            let itsBuild = there.xcodeBuild, itsBuild != build
+        else { return name }
+        return name + "-" + build
+    }
+
     /// Makes a (sparse) disk file at least `gigabytes` long; a smaller request leaves it as it is.
     static func grow(_ disk: String, toGB gigabytes: Int) throws {
         let size = Int64(gigabytes) * 1_000_000_000
@@ -70,21 +86,28 @@ public struct VMImageBuilder: Sendable {
         let base: VMImage
         do { base = try VMImage(directory: storage.image(baseName)) } catch { throw VMImageBuildError.noBaseImage(baseName) }
         let xcode = try Self.xcodeVersion(at: xcodePath)
-        let name = name ?? "xcode-\(xcode.version)"
+        let original = XcodeFingerprint(path: xcodePath)
+        let name = name ?? Self.defaultName(version: xcode.version, build: xcode.build, storage: storage)
         guard VMStorage.isValidImageName(name) else { throw VMImageBuildError.exists(name) }
         guard !FileManager.default.fileExists(atPath: storage.image(name).path) else { throw VMImageBuildError.exists(name) }
         if let reason = host.engine.unavailableReason() { throw VMError.failed(reason) }
         try await GuestKeys.ensure(storage: storage, runner: host.runner)
 
         let partial = storage.partialImage(name)
-        try? FileManager.default.removeItem(atPath: partial.path)
-        try FileManager.default.createDirectory(atPath: partial.path + "/share", withIntermediateDirectories: true)
-        // Held until the build ends, so the disk sweep leaves this partial alone.
-        let lock = try VMPartialLock(partial.path)
+        try FileManager.default.createDirectory(atPath: partial.path, withIntermediateDirectories: true)
+        // Held until the build ends, so the disk sweep leaves this partial alone, and so does another build: only its
+        // holder may empty what an interrupted one left.
+        let lock: VMPartialLock
+        do { lock = try VMPartialLock(partial.path) } catch { throw VMImageBuildError.beingBuilt(name) }
         defer { lock.release() }
         do {
-            let image = try await provision(base: base, into: partial, xcodePath: xcodePath, xcode: xcode, platforms: platforms,
-                diskGB: diskGB, homebrew: homebrew, metalToolchain: metalToolchain, now: now)
+            for entry in try FileManager.default.contentsOfDirectory(atPath: partial.path) where entry != VMPartialLock.fileName {
+                try FileManager.default.removeItem(atPath: partial.path + "/" + entry)
+            }
+            try FileManager.default.createDirectory(atPath: partial.path + "/share", withIntermediateDirectories: true)
+            let image = try await provision(base: base, into: partial, xcodePath: xcodePath, xcode: xcode, original: original,
+                platforms: platforms, diskGB: diskGB, homebrew: homebrew, metalToolchain: metalToolchain, now: now)
+            try Task.checkCancellation()
             try FileManager.default.removeItem(atPath: partial.path + "/share")
             try? FileManager.default.removeItem(atPath: partial.path + "/askpass.sh")
             lock.removeFile()
@@ -98,7 +121,7 @@ public struct VMImageBuilder: Sendable {
 
     private func provision(
         base: VMImage, into partial: VMImageDirectory, xcodePath: String, xcode: (version: String, build: String),
-        platforms: [String], diskGB: Int, homebrew: Bool, metalToolchain: Bool, now: Date
+        original: XcodeFingerprint?, platforms: [String], diskGB: Int, homebrew: Bool, metalToolchain: Bool, now: Date
     ) async throws -> VMImageMetadata {
         try VMVolume.clone(base.directory.disk, to: partial.disk)
         try Self.grow(partial.disk, toGB: diskGB)
@@ -130,7 +153,7 @@ public struct VMImageBuilder: Sendable {
             let address = try await waitForAddress(mac: config.macAddress, stopped: shutDown)
             progress("up at \(address) after \(VMLauncher.seconds(since: started))")
             let metadata = try await provisionGuest(
-                address: address, partial: partial, base: base, xcodePath: xcodePath, xcode: xcode, platforms: platforms,
+                address: address, partial: partial, base: base, xcodePath: xcodePath, xcode: xcode, original: original, platforms: platforms,
                 homebrew: homebrew, metalToolchain: metalToolchain, now: now, floor: guard_)
             progress("shutting down")
             let ssh = keySSH(partial)
@@ -155,7 +178,7 @@ public struct VMImageBuilder: Sendable {
 
     private func provisionGuest(
         address: String, partial: VMImageDirectory, base: VMImage, xcodePath: String, xcode: (version: String, build: String),
-        platforms: [String], homebrew: Bool, metalToolchain: Bool, now: Date, floor: FloorGuard
+        original: XcodeFingerprint?, platforms: [String], homebrew: Bool, metalToolchain: Bool, now: Date, floor: FloorGuard
     ) async throws -> VMImageMetadata {
         let publicKey = try GuestKeys.publicKey(storage: host.storage)
         // 1. admin: the host's key in, the published password out, password logins off.
@@ -236,7 +259,11 @@ public struct VMImageBuilder: Sendable {
         }
         // 4. This Mac's Xcode, as a tar stream: ditto from a virtio-fs share hit symlink loops in the spike.
         try await step("copy \(xcodePath) (Xcode \(xcode.version)) into the VM") {
-            try await streamXcode(xcodePath, address: address, ssh: ssh)
+            do { try await streamXcode(xcodePath, address: address, ssh: ssh) } catch let error where !(error is CancellationError) {
+                // tar fails on files that go away under it: say why.
+                throw XcodeFingerprint(path: xcodePath) == original ? error : VMImageBuildError.xcodeChanged(xcodePath)
+            }
+            guard XcodeFingerprint(path: xcodePath) == original else { throw VMImageBuildError.xcodeChanged(xcodePath) }
         }
         try floor.check()
         try await step("select Xcode, accept its license and run its first launch") {
@@ -284,8 +311,10 @@ public struct VMImageBuilder: Sendable {
         let built = lines.count >= 3 ? lines[2].replacingOccurrences(of: "Build version ", with: "") : xcode.build
         progress("macOS \(macOS), Xcode \(xcode.version) (\(built)), runtimes: \(runtimes.isEmpty ? "none" : runtimes.joined(separator: ", "))")
         return VMImageMetadata(
-            name: partial.name, macOS: macOS, xcode: xcode.version, xcodeBuild: built, simulatorRuntimes: runtimes,
-            source: "\(base.metadata.name) (\(base.metadata.source))", createdAt: now, buildUser: user)
+            // The build the host's bundle names, which is what an image is looked up by.
+            name: partial.name, macOS: macOS, xcode: xcode.version, xcodeBuild: xcode.build, simulatorRuntimes: runtimes,
+            source: "\(base.metadata.name) (\(base.metadata.source))", createdAt: now, buildUser: user,
+            homebrew: homebrew, metalToolchain: metalToolchain)
     }
 
     /// `tar -c` of the Xcode bundle on the host, `tar --hfsCompression -x` as root in the guest: the files stay

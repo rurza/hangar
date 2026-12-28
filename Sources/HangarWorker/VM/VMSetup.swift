@@ -131,9 +131,7 @@ public struct VMSetupFacts: Sendable {
     /// The job image made from this Mac's Xcode (same build, or the same version when the image has no build).
     public var imageForXcode: VMImageMetadata? {
         guard let xcode else { return nil }
-        return images.first { image in
-            image.isJobImage && (image.xcodeBuild.map { $0 == xcode.build } ?? (image.xcode == xcode.version))
-        }
+        return images.first { $0.isMade(from: xcode) }
     }
 
     /// The newest base (vanilla) image, to build from.

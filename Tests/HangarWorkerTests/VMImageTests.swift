@@ -102,6 +102,80 @@ import Testing
         #expect(VMImageBuilder.askpass == "#!/bin/sh\necho admin\n")
     }
 
+    private struct Setup {
+        let fixture: VMFixture
+        let runner = RecordingProcessRunner()
+        let engine = FakeEngine()
+        var xcode: String { fixture.root + "/Applications/Xcode.app" }
+        var builder: VMImageBuilder {
+            var host = fixture.host(engine, runner: runner)
+            host.clock = ImmediateClock()
+            return VMImageBuilder(host: host, progress: { _ in })
+        }
+        var images: [String] {
+            get throws { try FileManager.default.contentsOfDirectory(atPath: fixture.storage.images).sorted() }
+        }
+
+        init() throws {
+            fixture = try VMFixture()
+            try fixture.addImage("vanilla", xcode: nil, build: nil, buildUser: nil)
+            try XcodeLocatorTests.makeXcode(
+                in: URL(fileURLWithPath: fixture.root + "/Applications"), name: "Xcode.app", version: "27.3", build: "17D50")
+            // The guest's keys and address exist already: the build gets as far as the copy.
+            try FileManager.default.createDirectory(atPath: fixture.storage.keys, withIntermediateDirectories: true)
+            for key in [fixture.storage.privateKey, fixture.storage.publicKey] {
+                try Data("key".utf8).write(to: URL(fileURLWithPath: key))
+            }
+            let mac = VMMACAddress.leaseForm(VMMACAddress.forSlot(0xb0, machine: fixture.machineName))
+            let lease = "{\n\tname=vm\n\tip_address=192.168.64.99\n\thw_address=1,\(mac)\n\tidentifier=1,\(mac)\n\tlease=0x6a000000\n}\n"
+            try lease.write(toFile: fixture.leases, atomically: true, encoding: .utf8)
+        }
+
+        func build() async throws -> VMImage {
+            try await builder.build(from: "vanilla", xcodePath: xcode, name: nil, platforms: [])
+        }
+    }
+
+    /// The worker stops in the middle of the copy: the VM is stopped and nothing half-made stays.
+    @Test func aCancelledBuildStopsItsVMAndLeavesNoPartial() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        setup.runner.scriptHang { $0.executable == "/bin/sh" }
+        let task = Task { try await setup.build() }
+        await WorkerLoopTests.eventually { setup.runner.commands.contains { $0.executable == "/bin/sh" } }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(setup.engine.machines.first?.calls == [.start, .stop])
+        #expect(try setup.images == ["vanilla", "xcode-27.2"])
+    }
+
+    /// The App Store replaces Xcode under the copy: an image of half of each must not be kept.
+    @Test func anXcodeReplacedDuringTheCopyIsNotKept() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        setup.runner.script({ [fixture = setup.fixture] command in
+            guard command.executable == "/bin/sh" else { return false }
+            try? XcodeLocatorTests.makeXcode(
+                in: URL(fileURLWithPath: fixture.root + "/Applications"), name: "Xcode.app", version: "27.4", build: "17E10")
+            return true
+        }, lines: [])
+        await #expect(throws: VMImageBuildError.xcodeChanged(setup.xcode)) { try await setup.build() }
+        #expect(try setup.images == ["vanilla", "xcode-27.2"])
+    }
+
+    /// Two builds of one image (the worker's and one by hand) must not delete each other's files.
+    @Test func anImageBeingAssembledIsLeftToItsBuilder() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        let partial = setup.fixture.storage.partialImage("xcode-27.3").path
+        try FileManager.default.createDirectory(atPath: partial, withIntermediateDirectories: true)
+        let lock = try VMPartialLock(partial)
+        defer { lock.release() }
+        try Data("half".utf8).write(to: URL(fileURLWithPath: partial + "/disk.img"))
+        await #expect(throws: VMImageBuildError.beingBuilt("xcode-27.3")) { try await setup.build() }
+        #expect(FileManager.default.contents(atPath: partial + "/disk.img") == Data("half".utf8))
+    }
+
     @Test func buildingNeedsABaseImage() async throws {
         let fixture = try VMFixture()
         defer { fixture.cleanUp() }
