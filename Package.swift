@@ -71,7 +71,8 @@ let package = Package(
             .product(name: "HummingbirdTesting", package: "hummingbird"),
             .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
         ]),
-        .testTarget(name: "HangarWorkerTests", dependencies: ["HangarWorker"], resources: [.copy("Fixtures")]),
+        // With the server, for the test that takes an Xcode update through both.
+        .testTarget(name: "HangarWorkerTests", dependencies: ["HangarWorker", "HangarServer"], resources: [.copy("Fixtures")]),
         .testTarget(name: "HangarClientTests", dependencies: ["HangarClient", "HangarCore"]),
         .testTarget(name: "HangarMCPTests", dependencies: ["HangarMCP", "HangarClient", "HangarCore"]),
         .testTarget(name: "hangarTests", dependencies: ["hangar", "HangarClient", "HangarCore"]),
