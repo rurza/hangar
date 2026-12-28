@@ -903,7 +903,7 @@ Two rules now keep an update from stopping builds:
   previous image's options, in the running worker. The build holds a VM slot, reserving the next free one when all
   are busy, since macOS runs two macOS VMs at once; a job that waits for a slot meanwhile waits longer instead of
   failing, and two VMs too many is a reason to try again on either side. It needs room above the floor, the server's
-  word that the Mac is not paused, and everything else on the checklist. The Xcode is compared again after the copy.
+  word that the Mac is not paused, and everything else on the checklist. The Xcode is compared again after it is cloned.
   A failure is reported in `vm.imageBuild` and retried after 5, 15, 45, then every 120 minutes; the count is on disk
   before a build starts, so a worker that dies in one does not loop. A stop cancels the build and deletes its partial;
   a worker update waits for it. Only the default Xcode is looked after: images for others would cost gigabytes and
@@ -917,11 +917,22 @@ Two rules now keep an update from stopping builds:
 
 What a first live update and a review added the same day:
 
-- **Quarantine.** An Xcode downloaded with Safari carries `com.apple.quarantine`, `tar` brings it into the guest, and
-  the first `xcodebuild` there waits in `_dyld_start` for Gatekeeper's question; removing the flag later does not wake
-  it. The worker verifies the bundle on the host against a requirement (Apple's own signature or the App Store's, with
-  Xcode's identifier), unpacks it into a staging directory in the guest, removes the flag as root, checks that none is
-  left, and only then moves it to `/Applications/Xcode.app`. Nothing can run it before that.
+- **A broken seal.** The first `xcodebuild` in the guest waited in `_dyld_start` for Gatekeeper's question. Quarantine
+  looked like the cause, but it hung the same with every quarantine attribute removed and assessments turned off. The
+  cause was one file Xcode's build service had written into `SWBBuildService.bundle` during a build on the Mac: the
+  prompt's type is `BundleIntegrity`. `codesign --verify` without `--deep` passes such an Xcode. The guest remembers the
+  verdict, so removing the file there does not help: the bundle has to be intact before anything of it runs, and a guest
+  where it was not is thrown away. Any build can leave such a file again, and refusing the Xcode would stop the images
+  for good, so the worker heals a copy (`XcodeCopy`, `XcodeSignature`): it clones the bundle into its work directory
+  (VM storage is another volume, where clones do not reach), removes the files `codesign --verify --deep --strict` calls
+  added, one nested bundle a round, and goes on only when that check passes with Apple's requirement (its own signature
+  or the App Store's, with Xcode's identifier). Modified or missing files refuse the bundle. The clone also keeps builds
+  and the App Store from changing the bundle while `tar` reads it, so the Xcode is compared right after cloning. Leaving
+  files out of the `tar` instead would have left the result unverified until it is in the guest. There it is unpacked
+  into a staging directory, checked once more and only then moved to `/Applications/Xcode.app`. Measured with Xcode 27.3:
+  clone 47 s, healing 21 s, 0 MB of its own, deleting 14 s.
+- **Quarantine.** `com.apple.quarantine` of an Xcode downloaded with Safari goes as well, in the staging directory and as
+  root, since most of the bundle's files are read-only.
 - **Limits.** Every step in the guest has one, so a hang becomes a failed attempt with a reason. Starting and stopping a
   VM in Virtualization.framework cannot be cancelled and is not covered.
 - **Newer macOS.** The Xcode's `LSMinimumSystemVersion` is compared with the base before anything is copied. Only the
