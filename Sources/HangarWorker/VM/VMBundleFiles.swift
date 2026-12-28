@@ -95,6 +95,12 @@ public struct VMImageMetadata: Codable, Equatable, Sendable {
     /// A job image has a build user; a vanilla import is only a base to build one from.
     public var isJobImage: Bool { buildUser != nil }
 
+    /// Whether this image's macOS is at least `minimum`; an image that does not say its macOS is given the chance.
+    public func runsSoftware(needing minimum: String?) -> Bool {
+        guard let minimum, let version = macOS.split(separator: " ").first, XcodeVersion.isVersion(String(version)) else { return true }
+        return !XcodeVersion.isOlder(String(version), than: minimum)
+    }
+
     /// A job image made from this Xcode: the same build, or the same version when the image has no build.
     public func isMade(from xcode: VMSetupXcode) -> Bool {
         isJobImage && (xcodeBuild.map { $0 == xcode.build } ?? (self.xcode == xcode.version))

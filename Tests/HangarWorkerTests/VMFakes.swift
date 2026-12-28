@@ -250,7 +250,8 @@ struct VMFixture {
     /// Another image, a copy of xcode-27.2 with metadata of its own; `buildUser` nil makes a base image.
     @discardableResult
     func addImage(
-        _ name: String, xcode: String?, build: String?, buildUser: String? = "builder", created: TimeInterval = 100
+        _ name: String, xcode: String?, build: String?, buildUser: String? = "builder", created: TimeInterval = 100,
+        macOS: String = "26.6.2 (25G83)"
     ) throws -> VMImage {
         let directory = storage.image(name)
         try FileManager.default.createDirectory(atPath: directory.path, withIntermediateDirectories: true)
@@ -260,7 +261,7 @@ struct VMFixture {
         }
         try VMBundleFile.write(
             VMImageMetadata(
-                name: name, macOS: "26.6.2 (25G83)", xcode: xcode, xcodeBuild: build, source: "vanilla-26.6.2",
+                name: name, macOS: macOS, xcode: xcode, xcodeBuild: build, source: "vanilla-26.6.2",
                 createdAt: Date(timeIntervalSince1970: created), buildUser: buildUser),
             to: directory.metadata)
         return try VMImage(directory: directory)
@@ -285,4 +286,20 @@ struct VMFixture {
     }
 
     func cleanUp() { try? FileManager.default.removeItem(atPath: root) }
+}
+
+/// Sleeps until the test lets time run out: `expire` ends every sleep under way, not later ones.
+final class ExpiringClock: Clock {
+    typealias Instant = ContinuousClock.Instant
+    private let expiries = Mutex(0)
+
+    var now: Instant { ContinuousClock.now }
+    var minimumResolution: Duration { .zero }
+
+    func expire() { expiries.withLock { $0 += 1 } }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        let started = expiries.withLock { $0 }
+        while expiries.withLock({ $0 }) == started { try await Task.sleep(for: .milliseconds(5)) }
+    }
 }

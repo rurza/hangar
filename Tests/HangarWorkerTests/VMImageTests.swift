@@ -79,7 +79,7 @@ import Testing
     }
 }
 
-@Suite struct VMImageBuilderTests {
+@Suite(.timeLimit(.minutes(1))) struct VMImageBuilderTests {
     @Test func runtimesAreReadFromSimctlsJSON() {
         let json = #"{"runtimes":[{"name":"iOS 27.2","isAvailable":true},{"name":"watchOS 27.0","isAvailable":false},{"name":"visionOS 27.1"}]}"#
         #expect(VMImageBuilder.runtimeNames(fromJSON: Data(json.utf8)) == ["iOS 27.2", "visionOS 27.1"])
@@ -134,6 +134,103 @@ import Testing
         func build() async throws -> VMImage {
             try await builder.build(from: "vanilla", xcodePath: xcode, name: nil, platforms: [])
         }
+    }
+
+    /// The incident: an Xcode downloaded with Safari is quarantined, and the first `xcodebuild` in the guest waited for
+    /// ever for someone to answer Gatekeeper. The script runs here for real, with a `sudo` that does nothing.
+    @Test func theCopyInTheGuestLosesItsQuarantineBeforeItGetsItsPlace() async throws {
+        let root = NSTemporaryDirectory() + "hangar-install-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let fileManager = FileManager.default
+        for directory in ["bin", "host/My Xcode.app/Contents", "guest"] {
+            try fileManager.createDirectory(atPath: root + "/" + directory, withIntermediateDirectories: true)
+        }
+        try "#!/bin/sh\nshift\nexec \"$@\"\n".write(toFile: root + "/bin/sudo", atomically: true, encoding: .utf8)
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root + "/bin/sudo")
+        let tool = "My Xcode.app/Contents/xcodebuild"
+        try Data("tool".utf8).write(to: URL(fileURLWithPath: root + "/host/" + tool))
+        try fileManager.createSymbolicLink(atPath: root + "/host/My Xcode.app/dangling", withDestinationPath: "nowhere")
+        for (name, value) in [("com.apple.quarantine", "01c1;00000000;Safari;X"), ("com.example.signature", "kept")] {
+            #expect(setxattr(root + "/host/" + tool, name, value, value.utf8.count, 0, 0) == 0)
+        }
+        func install(_ script: String) async throws -> Int32 {
+            let quoted = GuestSSH.quote(root + "/host")
+            return try await LiveProcessRunner().run(ProcessCommand(
+                executable: "/bin/sh", arguments: ["-c", "tar -C \(quoted) -cf - 'My Xcode.app' | (\(script))"],
+                environment: ["PATH": root + "/bin:/usr/bin:/bin:/usr/sbin:/sbin"]), onLine: { _ in }).exitCode
+        }
+        func has(_ name: String, _ path: String) -> Bool { getxattr(path, name, nil, 0, 0, 0) >= 0 }
+        let script = VMImageBuilder.installScript(bundle: "My Xcode.app", applications: root + "/guest")
+        let installed = root + "/guest/Xcode.app/Contents/xcodebuild"
+        #expect(try await install(script) == 0)
+        #expect(!has("com.apple.quarantine", installed) && has("com.example.signature", installed))
+        #expect(try fileManager.contentsOfDirectory(atPath: root + "/guest") == ["Xcode.app"])
+
+        // Were the flag to survive, the bundle would never get to where something runs it.
+        try fileManager.removeItem(atPath: root + "/guest/Xcode.app")
+        #expect(try await install(script.replacingOccurrences(of: "xattr -s -d", with: "true")) != 0)
+        #expect(!fileManager.fileExists(atPath: root + "/guest/Xcode.app"))
+        // This Mac's own copy keeps its flag.
+        #expect(has("com.apple.quarantine", root + "/host/" + tool))
+    }
+
+    /// Without Gatekeeper in the guest, only an Xcode Apple signed goes into an image.
+    @Test func anXcodeAppleDidNotSignIsNotBuiltIn() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        setup.runner.script({ $0.executable == "/usr/bin/codesign" }, lines: ["\(setup.xcode): a sealed resource is missing or invalid"], exitCode: 1)
+        await #expect(throws: VMImageBuildError.notApplesXcode(
+            setup.xcode, detail: "\(setup.xcode): a sealed resource is missing or invalid")
+        ) { try await setup.build() }
+        #expect(setup.engine.machines.isEmpty)
+        #expect(try setup.images == ["vanilla", "xcode-27.2"])
+    }
+
+    /// Apple's requirement language, checked by codesign itself against things that are not Xcode.
+    @Test func onlyXcodePassesTheRequirement() async throws {
+        await #expect(throws: VMImageBuildError.self) { try await XcodeSignature(runner: LiveProcessRunner()).verify("/bin/ls") }
+        let parsed = try await LiveProcessRunner().run(
+            ProcessCommand(executable: "/usr/bin/csreq", arguments: ["-r=" + XcodeSignature.requirement, "-t"]), onLine: { _ in })
+        #expect(parsed.exitCode == 0, "\(parsed.output)")
+    }
+
+    /// A guest that hangs fails the attempt with the step's name, and its VM and files go.
+    @Test func aStepThatHangsEndsTheBuild() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        let firstLaunch: @Sendable (ProcessCommand) -> Bool = { $0.arguments.last?.contains("-runFirstLaunch") == true }
+        setup.runner.scriptHang(firstLaunch)
+        let clock = ExpiringClock()
+        var builder = setup.builder
+        builder.limitClock = clock
+        let task = Task { [builder] in try await builder.build(from: "vanilla", xcodePath: setup.xcode, name: nil, platforms: []) }
+        await WorkerLoopTests.eventually { setup.runner.commands.contains(where: firstLaunch) }
+        let expiring = Task {
+            while !Task.isCancelled {
+                clock.expire()
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        defer { expiring.cancel() }
+        await #expect(throws: VMImageBuildError.timedOut(
+            step: "select Xcode, accept its license and run its first launch", limit: .seconds(1800))) {
+            // The suite's limit has to end the build too, should no other one.
+            try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        }
+        #expect(setup.engine.machines.first?.calls == [.start, .stop])
+        #expect(try setup.images == ["vanilla", "xcode-27.2"])
+    }
+
+    @Test func aBaseWithTooOldAMacOSFailsBeforeAnythingIsCopied() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        try XcodeLocatorTests.makeXcode(
+            in: URL(fileURLWithPath: setup.fixture.root + "/Applications"), name: "Xcode.app", version: "27.4", build: "17E10",
+            minimumMacOS: "26.10")
+        await #expect(throws: VMImageBuildError.macOSTooOld(xcode: "27.4", needs: "26.10", base: "vanilla", has: "26.6.2 (25G83)")) {
+            try await setup.build()
+        }
+        #expect(setup.engine.machines.isEmpty)
     }
 
     /// The worker stops in the middle of the copy: the VM is stopped and nothing half-made stays.

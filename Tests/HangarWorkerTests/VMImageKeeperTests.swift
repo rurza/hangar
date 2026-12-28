@@ -58,17 +58,11 @@ private final class Mac: Sendable {
     /// The worker starts again: its memory is gone, the disk is not.
     func restart() { keeperBox.withLock { $0 = makeKeeper() } }
 
-    func install(_ version: String, _ build: String, complete: Bool = true) throws {
+    func install(_ version: String, _ build: String, complete: Bool = true, minimumMacOS: String? = nil) throws {
         try? FileManager.default.removeItem(atPath: applications)
         try XcodeLocatorTests.makeXcode(
-            in: URL(fileURLWithPath: applications), name: "Xcode.app", version: version, build: build)
-        guard complete else { return }
-        for path in XcodeFingerprint.complete {
-            let file = applications + "/Xcode.app/" + path
-            try FileManager.default.createDirectory(
-                atPath: (file as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try Data(build.utf8).write(to: URL(fileURLWithPath: file))
-        }
+            in: URL(fileURLWithPath: applications), name: "Xcode.app", version: version, build: build, complete: complete,
+            minimumMacOS: minimumMacOS)
     }
 
     /// Ticks every minute until `minutes` have passed, as the running worker does.

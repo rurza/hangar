@@ -5,12 +5,25 @@ import Testing
 @testable import HangarWorker
 
 @Suite struct XcodeLocatorTests {
-    static func makeXcode(in directory: URL, name: String, version: String, build: String) throws {
+    /// `complete` false leaves out what an Xcode still being copied lacks.
+    static func makeXcode(
+        in directory: URL, name: String, version: String, build: String, complete: Bool = true, minimumMacOS: String? = nil
+    ) throws {
         let contents = directory.appendingPathComponent("\(name)/Contents")
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
         let plist: [String: String] = ["CFBundleShortVersionString": version, "ProductBuildVersion": build]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: contents.appendingPathComponent("version.plist"))
+        if let minimumMacOS {
+            try PropertyListSerialization.data(fromPropertyList: ["LSMinimumSystemVersion": minimumMacOS], format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+        }
+        guard complete else { return }
+        for path in XcodeFingerprint.complete {
+            let file = directory.appendingPathComponent("\(name)/\(path)")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(build.utf8).write(to: file)
+        }
     }
 
     static func tempDirectory() throws -> URL {

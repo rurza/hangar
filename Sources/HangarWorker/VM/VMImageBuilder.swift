@@ -12,6 +12,12 @@ public enum VMImageBuildError: Error, Equatable, CustomStringConvertible {
     case beingBuilt(String)
     /// The Xcode was replaced while it was copied, so the copy may be half of each.
     case xcodeChanged(String)
+    /// The Xcode is not signed by Apple, or something in it changed since.
+    case notApplesXcode(String, detail: String)
+    /// A step took longer than it ever should: the guest hangs.
+    case timedOut(step: String, limit: Duration)
+    /// The new Xcode needs a newer macOS than the base image has.
+    case macOSTooOld(xcode: String, needs: String, base: String, has: String)
 
     public var description: String {
         switch self {
@@ -21,6 +27,10 @@ public enum VMImageBuildError: Error, Equatable, CustomStringConvertible {
         case .lowDisk(let free, let floor): "stopped: only \(free) GB free on the VM storage volume (the floor is \(floor) GB)"
         case .beingBuilt(let name): "\(name) is being built right now (the worker builds an image for a new Xcode by itself; see Machines)"
         case .xcodeChanged(let path): "\(path) was replaced while it was copied"
+        case .notApplesXcode(let path, let detail): "\(path) is not Apple's Xcode, or was changed after Apple signed it, so it was not put into an image: \(detail)"
+        case .timedOut(let step, let limit): "gave up after \(limit.components.seconds / 60) minutes: the VM did not finish “\(step)”"
+        case .macOSTooOld(let xcode, let needs, let base, let has):
+            "Xcode \(xcode) needs macOS \(needs), and the base image \(base) has \(has)"
         case .guestDidNotShutDown: "the VM did not shut down within 3 minutes"
         }
     }
@@ -37,6 +47,8 @@ public struct VMImageBuilder: Sendable {
     public var host: VMHost
     public var progress: @Sendable (String) -> Void
     public var passwords: any PasswordGenerating
+    /// Measures the steps' time limits; `host.clock` paces the waits between looks.
+    var limitClock: any Clock<Duration> = ContinuousClock()
 
     public init(host: VMHost, progress: @escaping @Sendable (String) -> Void, passwords: any PasswordGenerating = RandomPasswordGenerator()) {
         self.host = host
@@ -52,6 +64,14 @@ public struct VMImageBuilder: Sendable {
             let build = plist["ProductBuildVersion"] as? String
         else { throw VMImageBuildError.xcodeUnreadable(path) }
         return (version, build)
+    }
+
+    /// "26.6", the oldest macOS an Xcode bundle runs on; nil when it does not say.
+    public static func minimumMacOS(at path: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: path + "/Contents/Info.plist"),
+            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return nil }
+        return plist["LSMinimumSystemVersion"] as? String
     }
 
     /// The default size of a job image's disk. Clones share blocks with the image, so only what a job writes costs space.
@@ -87,6 +107,9 @@ public struct VMImageBuilder: Sendable {
         do { base = try VMImage(directory: storage.image(baseName)) } catch { throw VMImageBuildError.noBaseImage(baseName) }
         let xcode = try Self.xcodeVersion(at: xcodePath)
         let original = XcodeFingerprint(path: xcodePath)
+        if let needs = Self.minimumMacOS(at: xcodePath), !base.metadata.runsSoftware(needing: needs) {
+            throw VMImageBuildError.macOSTooOld(xcode: xcode.version, needs: needs, base: baseName, has: base.metadata.macOS)
+        }
         let name = name ?? Self.defaultName(version: xcode.version, build: xcode.build, storage: storage)
         guard VMStorage.isValidImageName(name) else { throw VMImageBuildError.exists(name) }
         guard !FileManager.default.fileExists(atPath: storage.image(name).path) else { throw VMImageBuildError.exists(name) }
@@ -105,6 +128,9 @@ public struct VMImageBuilder: Sendable {
                 try FileManager.default.removeItem(atPath: partial.path + "/" + entry)
             }
             try FileManager.default.createDirectory(atPath: partial.path + "/share", withIntermediateDirectories: true)
+            try await step("check that \(xcodePath) is Apple's and unchanged", limit: .seconds(20 * 60)) {
+                try await XcodeSignature(runner: host.runner).verify(xcodePath)
+            }
             let image = try await provision(base: base, into: partial, xcodePath: xcodePath, xcode: xcode, original: original,
                 platforms: platforms, diskGB: diskGB, homebrew: homebrew, metalToolchain: metalToolchain, now: now)
             try Task.checkCancellation()
@@ -157,7 +183,9 @@ public struct VMImageBuilder: Sendable {
                 homebrew: homebrew, metalToolchain: metalToolchain, now: now, floor: guard_)
             progress("shutting down")
             let ssh = keySSH(partial)
-            _ = try? await ssh.run(user: "admin", host: address, "sudo -n shutdown -h now")
+            _ = try? await withTimeLimit(.seconds(60), clock: limitClock, error: VMImageBuildError.guestDidNotShutDown) {
+                try await ssh.run(user: "admin", host: address, "sudo -n shutdown -h now")
+            }
             let deadline = ContinuousClock.now + .seconds(180)
             while shutDown.value == nil, ContinuousClock.now < deadline { try await host.clock.sleep(for: .seconds(1)) }
             if shutDown.value == nil {
@@ -185,15 +213,15 @@ public struct VMImageBuilder: Sendable {
         let password = GuestSSH(
             runner: host.runner, privateKey: host.storage.privateKey, hostKeys: .record(knownHosts: partial.knownHosts),
             askpassScript: partial.path + "/askpass.sh")
-        try await waitForSSH(password, address: address)
-        try await step("install the host's key for admin") {
+        try await step("wait for the VM to answer SSH", limit: .seconds(6 * 60)) { try await waitForSSH(password, address: address) }
+        try await step("install the host's key for admin", limit: .seconds(5 * 60)) {
             try await password.require(
                 "install admin's key", user: "admin", host: address,
                 "mkdir -p -m 0700 .ssh && cat >> .ssh/authorized_keys && chmod 0600 .ssh/authorized_keys",
                 input: SensitiveText(publicKey + "\n"))
         }
         let ssh = keySSH(partial)
-        try await step("replace admin's password and turn off password logins") {
+        try await step("replace admin's password and turn off password logins", limit: .seconds(5 * 60)) {
             try await ssh.require(
                 "rotate admin's password", user: "admin", host: address,
                 "read -r p && sudo -n dscl . -passwd /Users/admin \(Self.vanillaPassword) \"$p\" && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | sudo -n tee /etc/ssh/sshd_config.d/100-hangar.conf >/dev/null",
@@ -201,7 +229,7 @@ public struct VMImageBuilder: Sendable {
         }
         // 2. builder: a standard user, no sudo, logged in automatically so the saved state holds its GUI session.
         let user = Self.buildUser
-        try await step("create the build user \(user) (not an administrator) with automatic login") {
+        try await step("create the build user \(user) (not an administrator) with automatic login", limit: .seconds(10 * 60)) {
             // sysadminctl -autologin records the user but leaves the image's /etc/kcpassword (admin's) in place, so
             // the login window fails; the file is written here instead.
             let password = passwords.generate()
@@ -226,7 +254,7 @@ public struct VMImageBuilder: Sendable {
         // The disk file grew before boot. The recovery partition sits right after the system container and SIP will not
         // let it go, so the new space becomes its own APFS volume, /Volumes/workspace (Xcode Cloud's path), where a
         // job's checkout, DerivedData and TMPDIR go.
-        try await step("add the workspace volume in the disk's free space") {
+        try await step("add the workspace volume in the disk's free space", limit: .seconds(10 * 60)) {
             try await ssh.require(
                 "add /Volumes/workspace", user: "admin", host: address,
                 """
@@ -243,13 +271,13 @@ public struct VMImageBuilder: Sendable {
         }
         // 3. /opt/homebrew, empty and builder's: a job's script can put Homebrew there without sudo (from its tarball)
         // and get bottles, as on Xcode Cloud. Homebrew itself goes in only when asked for.
-        try await step("give \(user) an empty /opt/homebrew") {
+        try await step("give \(user) an empty /opt/homebrew", limit: .seconds(5 * 60)) {
             try await ssh.require(
                 "own /opt/homebrew", user: "admin", host: address,
                 "sudo -n mkdir -p /opt/homebrew && sudo -n chown -R \(user):admin /opt/homebrew")
         }
         if homebrew {
-            try await step("install Homebrew into /opt/homebrew") {
+            try await step("install Homebrew into /opt/homebrew", limit: .seconds(30 * 60)) {
                 // `brew update` turns the tarball into a git checkout, so later updates work; its output is long.
                 try await ssh.require(
                     "install Homebrew", user: user, host: address,
@@ -258,7 +286,7 @@ public struct VMImageBuilder: Sendable {
             }
         }
         // 4. This Mac's Xcode, as a tar stream: ditto from a virtio-fs share hit symlink loops in the spike.
-        try await step("copy \(xcodePath) (Xcode \(xcode.version)) into the VM") {
+        try await step("copy \(xcodePath) (Xcode \(xcode.version)) into the VM", limit: .seconds(60 * 60)) {
             do { try await streamXcode(xcodePath, address: address, ssh: ssh) } catch let error where !(error is CancellationError) {
                 // tar fails on files that go away under it: say why.
                 throw XcodeFingerprint(path: xcodePath) == original ? error : VMImageBuildError.xcodeChanged(xcodePath)
@@ -266,14 +294,14 @@ public struct VMImageBuilder: Sendable {
             guard XcodeFingerprint(path: xcodePath) == original else { throw VMImageBuildError.xcodeChanged(xcodePath) }
         }
         try floor.check()
-        try await step("select Xcode, accept its license and run its first launch") {
+        try await step("select Xcode, accept its license and run its first launch", limit: .seconds(30 * 60)) {
             try await ssh.require(
                 "set up Xcode", user: "admin", host: address,
                 "sudo -n xcode-select -s /Applications/Xcode.app/Contents/Developer && sudo -n xcodebuild -license accept && sudo -n xcodebuild -runFirstLaunch 2>&1 | tail -3",
                 onLine: progress)
         }
         if metalToolchain {
-            try await step("download the Metal toolchain") {
+            try await step("download the Metal toolchain", limit: .seconds(60 * 60)) {
                 try await ssh.require(
                     "download the Metal toolchain", user: "admin", host: address,
                     "set -o pipefail; sudo -n xcodebuild -downloadComponent MetalToolchain 2>&1 | tail -3", onLine: progress)
@@ -281,7 +309,7 @@ public struct VMImageBuilder: Sendable {
             try floor.check()
         }
         for platform in platforms {
-            try await step("download the \(platform) simulator platform") {
+            try await step("download the \(platform) simulator platform", limit: .seconds(90 * 60)) {
                 try await ssh.require(
                     "download \(platform)", user: "admin", host: address,
                     "set -o pipefail; sudo -n xcodebuild -downloadPlatform \(GuestSSH.quote(platform)) 2>&1 | tail -3", onLine: progress)
@@ -289,7 +317,7 @@ public struct VMImageBuilder: Sendable {
             try floor.check()
         }
         // 5. Quiet: no Spotlight (a fresh guest sat at a load of 50), no sleep, no updates.
-        try await step("turn off Spotlight, sleep, the screen saver and software update") {
+        try await step("turn off Spotlight, sleep, the screen saver and software update", limit: .seconds(10 * 60)) {
             try await ssh.require(
                 "quiet the guest", user: "admin", host: address,
                 """
@@ -302,13 +330,18 @@ public struct VMImageBuilder: Sendable {
                 """)
         }
         // 6. What the image holds.
-        let facts = try await ssh.run(
-            user: user, host: address,
-            "sw_vers -productVersion; sw_vers -buildVersion; xcodebuild -version | tail -1; xcrun simctl list runtimes -j 2>/dev/null")
+        let facts = try await step("read what the image holds", limit: .seconds(10 * 60)) {
+            try await ssh.run(
+                user: user, host: address,
+                "sw_vers -productVersion; sw_vers -buildVersion; xcodebuild -version | tail -1; xcrun simctl list runtimes -j 2>/dev/null")
+        }
         let lines = facts.output.split(separator: "\n", maxSplits: 3).map(String.init)
-        let macOS = lines.count >= 2 ? "\(lines[0]) (\(lines[1]))" : ""
+        guard lines.count >= 3, lines[2].hasPrefix("Build version ") else {
+            throw VMError.failed("Xcode \(xcode.version) does not run in the VM: \(lines.dropFirst(2).first ?? "no answer")")
+        }
+        let macOS = "\(lines[0]) (\(lines[1]))"
         let runtimes = lines.count >= 4 ? Self.runtimeNames(fromJSON: Data(lines[3].utf8)) : []
-        let built = lines.count >= 3 ? lines[2].replacingOccurrences(of: "Build version ", with: "") : xcode.build
+        let built = lines[2].dropFirst("Build version ".count)
         progress("macOS \(macOS), Xcode \(xcode.version) (\(built)), runtimes: \(runtimes.isEmpty ? "none" : runtimes.joined(separator: ", "))")
         return VMImageMetadata(
             // The build the host's bundle names, which is what an image is looked up by.
@@ -317,12 +350,30 @@ public struct VMImageBuilder: Sendable {
             homebrew: homebrew, metalToolchain: metalToolchain)
     }
 
+    /// What unpacks the bundle in the guest, as root. An Xcode downloaded with a browser carries `com.apple.quarantine`,
+    /// and tar brings it along. In the guest the first `xcodebuild` would then wait for ever in `_dyld_start` for someone
+    /// to answer Gatekeeper, and removing the flag later does not wake it. So the flag goes, and is checked to be gone,
+    /// before the bundle gets its place: nothing can run it earlier. `verify` has checked the bundle on the host. Only
+    /// this attribute goes: others hold signatures.
+    static func installScript(bundle: String, applications: String = "/Applications") -> String {
+        let staging = GuestSSH.quote(applications + "/.hangar-xcode")
+        let xcode = GuestSSH.quote(applications + "/Xcode.app")
+        let quarantined = "sudo -n find \(staging) -xattrname com.apple.quarantine"
+        return [
+            "sudo -n rm -rf \(xcode) \(staging)", "sudo -n mkdir -p \(staging)",
+            "sudo -n tar -C \(staging) --hfsCompression -xpf -",
+            "\(quarantined) -exec xattr -s -d com.apple.quarantine {} +",
+            "[ -z \"$(\(quarantined) -print -quit)\" ]",
+            "sudo -n mv \(staging)/\(GuestSSH.quote(bundle)) \(xcode)", "sudo -n rmdir \(staging)",
+        ].joined(separator: " && ")
+    }
+
     /// `tar -c` of the Xcode bundle on the host, `tar --hfsCompression -x` as root in the guest: the files stay
     /// compressed (8.9 GB of Xcode 27.2 is 3.7 GB on disk).
     private func streamXcode(_ path: String, address: String, ssh: GuestSSH) async throws {
         let parent = (path as NSString).deletingLastPathComponent
         let bundle = (path as NSString).lastPathComponent
-        let remote = "sudo -n rm -rf /Applications/Xcode.app && sudo -n mkdir -p /Applications/.hangar-xcode && sudo -n tar -C /Applications/.hangar-xcode --hfsCompression -xpf - && sudo -n mv /Applications/.hangar-xcode/\(GuestSSH.quote(bundle)) /Applications/Xcode.app && sudo -n rmdir /Applications/.hangar-xcode"
+        let remote = Self.installScript(bundle: bundle)
         let sshCommand = (["/usr/bin/ssh"] + ssh.options() + ["admin@\(address)", "--", remote]).map(GuestSSH.quote).joined(separator: " ")
         let script = "/usr/bin/tar -C \(GuestSSH.quote(parent)) -cf - \(GuestSSH.quote(bundle)) | \(sshCommand)"
         let started = ContinuousClock.now
@@ -362,11 +413,17 @@ public struct VMImageBuilder: Sendable {
         GuestSSH(runner: host.runner, privateKey: host.storage.privateKey, hostKeys: .record(knownHosts: partial.knownHosts))
     }
 
-    private func step(_ title: String, _ body: () async throws -> Void) async throws {
+    /// Every step has a limit well above what it takes: a guest that hangs fails the build, which is then cleaned up and
+    /// tried again, instead of keeping its slot for ever.
+    @discardableResult
+    private func step<Value: Sendable>(
+        _ title: String, limit: Duration, _ body: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
         progress("→ \(title)")
         let started = ContinuousClock.now
-        try await body()
+        let value = try await withTimeLimit(limit, clock: limitClock, error: VMImageBuildError.timedOut(step: title, limit: limit), body)
         progress("  done in \(VMLauncher.seconds(since: started))")
+        return value
     }
 
     private func waitForAddress(mac: String, stopped: StopFlag) async throws -> String {
