@@ -129,11 +129,14 @@ public struct VMJobRunner: JobRunning {
         }
         // A slot can be held for a minute while its state is saved again; the job waits for it.
         var acquired = slots.acquire()
-        var slotDeadline = ContinuousClock.now + slotWait
-        while acquired == nil, ContinuousClock.now < slotDeadline, !cancelled() {
-            if imageBuildTakesRoom { slotDeadline = ContinuousClock.now + slotWait }
-            try? await host.clock.sleep(for: .seconds(1))
+        var wait = RoomWait(limit: slotWait)
+        while acquired == nil, !cancelled() {
+            let isLastLook = wait.isOver(imageBuild: imageBuildTakesRoom)
             acquired = slots.acquire()
+            if acquired != nil { break }
+            // Asked again: an image build may have taken the slot since.
+            if isLastLook, wait.isOver(imageBuild: imageBuildTakesRoom) { break }
+            try? await host.clock.sleep(for: .seconds(1))
         }
         guard let slot = acquired else {
             if cancelled() { return await finish(jobID, JobResult(status: .cancelled, failureReason: stopReason())) }
@@ -218,17 +221,38 @@ public struct VMJobRunner: JobRunning {
         slots.maintenanceCount > 0 || VMPartialLock.heldPartials(in: host.storage).isEmpty == false
     }
 
+    /// When a wait for a slot or for room is over: `limit` after it began, or after the look that found the last image
+    /// build gone. A look may come much later than planned (the Mac slept), so a build that was there at the look before
+    /// counts as having ended just now.
+    struct RoomWait {
+        private let limit: Duration
+        private var deadline: ContinuousClock.Instant
+        private var sawImageBuild = false
+
+        init(limit: Duration, now: ContinuousClock.Instant = .now) {
+            self.limit = limit
+            deadline = now + limit
+        }
+
+        /// Ask before looking for room, so that the look of a wait that is over is the last one, not one never taken.
+        mutating func isOver(imageBuild: Bool, now: ContinuousClock.Instant = .now) -> Bool {
+            if imageBuild || sawImageBuild { deadline = now + limit }
+            sawImageBuild = imageBuild
+            return !imageBuild && now >= deadline
+        }
+    }
+
     /// Boots the job's VM. While this Mac already runs two macOS VMs (one of them perhaps the owner's), the slot
     /// counts as busy: it tries again every `roomRetry` until `slotWait` has passed or the job is cancelled.
     func bootWaitingForRoom(
         image: VMImage, slot: Int, job: VMJobDirectory, user: String, cancelled: @Sendable () -> Bool
     ) async throws -> RunningVM {
-        var deadline = ContinuousClock.now + slotWait
+        var wait = RoomWait(limit: slotWait)
         while true {
-            if imageBuildTakesRoom { deadline = ContinuousClock.now + slotWait }
+            let isLastLook = wait.isOver(imageBuild: imageBuildTakesRoom)
             do {
                 return try await launcher.bootJob(image: image, slot: slot, job: job, user: user)
-            } catch VMError.tooManyVMs where ContinuousClock.now < deadline && !cancelled() {
+            } catch VMError.tooManyVMs where !cancelled() && !(isLastLook && wait.isOver(imageBuild: imageBuildTakesRoom)) {
                 logger.notice("this Mac already runs two macOS VMs; trying again in \(roomRetry)", metadata: ["job": "\(job.path)"])
                 for file in [job.disk, job.nvram] { try? FileManager.default.removeItem(atPath: file) }
                 try await host.clock.sleep(for: roomRetry)

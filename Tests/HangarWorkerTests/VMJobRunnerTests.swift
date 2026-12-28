@@ -196,6 +196,25 @@ struct ImmediateClock: Clock {
     }
 }
 
+/// A clock whose sleeps return at once, each after `onSleep` was told its number (from 1): a test changes what the next
+/// look finds.
+struct SteppedClock: Clock {
+    let onSleep: @Sendable (Int) -> Void
+    private let sleeps = Sleeps()
+
+    private final class Sleeps: Sendable { let count = Mutex(0) }
+
+    init(onSleep: @escaping @Sendable (Int) -> Void) { self.onSleep = onSleep }
+
+    var now: ContinuousClock.Instant { ContinuousClock.now }
+    var minimumResolution: Duration { .zero }
+    func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
+        try Task.checkCancellation()
+        onSleep(sleeps.count.withLock { $0 += 1; return $0 })
+        await Task.yield()
+    }
+}
+
 @Suite(.timeLimit(.minutes(1))) struct VMJobRunnerTests {
     struct Setup {
         let fixture: VMFixture
@@ -461,6 +480,21 @@ struct ImmediateClock: Clock {
         #expect(setup.pool.acquire() == 0)
     }
 
+    /// A runner whose `slotWait` has always passed, and whose waits take no time.
+    static func impatientRunner(
+        _ setup: Setup, engine: FakeEngine, slots: VMSlotPool, onSleep: @escaping @Sendable (Int) -> Void
+    ) -> VMJobRunner {
+        var launcher = VMLauncher(host: setup.fixture.host(engine, runner: setup.runner))
+        launcher.pollInterval = .milliseconds(10)
+        launcher.host.clock = SteppedClock(onSleep: onSleep)
+        var jobRunner = VMJobRunner(
+            launcher: launcher, connection: setup.connection, serverURL: URL(string: "http://mini:8787")!,
+            identity: setup.identity, slots: slots, workerBinary: "/bin/true", sessions: setup.launcher,
+            cancelGrace: .seconds(1))
+        jobRunner.slotWait = .zero
+        return jobRunner
+    }
+
     @Test func aMacAlreadyRunningTwoVMsMakesTheJobWaitNotFail() async throws {
         let setup = try Setup(saved: false, script: Self.succeeding)
         defer { setup.fixture.cleanUp() }
@@ -478,32 +512,66 @@ struct ImmediateClock: Clock {
         #expect(engine.machines.prefix(3).map { $0.calls.first } == [.start, .start, .start])
     }
 
-    /// One slot, held by an image build for longer than a job waits for a busy one. The build ends with a newer image,
-    /// and the sweep takes the old one before the job gets the slot.
+    /// One slot, held by an image build for longer than a job waits for a busy one: with no wait at all, every look comes
+    /// after the deadline, as on a Mac that slept. The build ends with a newer image, and the sweep takes the old one
+    /// before the job gets the slot.
     @Test func aJobWaitsOutAnImageBuildAndRunsInTheImageThereIsThen() async throws {
         let setup = try Setup(saved: false, script: Self.succeeding)
         defer { setup.fixture.cleanUp() }
         let slot = try #require(setup.pool.acquireForMaintenance())
-        var launcher = VMLauncher(host: setup.fixture.host(setup.engine, runner: setup.runner))
-        launcher.pollInterval = .milliseconds(10)
-        launcher.host.clock = ImmediateClock()
-        var jobRunner = VMJobRunner(
-            launcher: launcher, connection: setup.connection, serverURL: URL(string: "http://mini:8787")!,
-            identity: setup.identity, slots: setup.pool, workerBinary: "/bin/true", sessions: setup.launcher,
-            cancelGrace: .seconds(1))
-        // Longer than a busy Mac may hold up one look, shorter than the image build below.
-        jobRunner.slotWait = .milliseconds(500)
-        let running = Task { [jobRunner] in
-            await jobRunner.run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        let jobRunner = Self.impatientRunner(setup, engine: setup.engine, slots: setup.pool) { [fixture = setup.fixture, pool = setup.pool] sleep in
+            guard sleep == 3 else { return }
+            do {
+                try fixture.addImage("xcode-27.3", xcode: "27.3", build: "17D50")
+                try FileManager.default.removeItem(atPath: fixture.storage.image("xcode-27.2").path)
+            } catch { Issue.record(error) }
+            pool.release(slot)
         }
-        try await Task.sleep(for: .milliseconds(1500))
-        try setup.fixture.addImage("xcode-27.3", xcode: "27.3", build: "17D50")
-        try FileManager.default.removeItem(atPath: setup.fixture.storage.image("xcode-27.2").path)
-        setup.pool.release(slot)
-        let result = await running.value
+        let result = await jobRunner.run(Self.archive(), cancelled: { false }, stopReason: { nil })
         #expect(result.status == .succeeded, "\(result)")
         #expect(setup.engine.machines.first?.calls.first == .start)
         #expect(setup.pool.freeCount == 1)
+    }
+
+    /// The job has a slot, but an image build's VM is one of the two macOS allows.
+    @Test func aJobWithASlotWaitsOutAnImageBuildThatTakesItsRoom() async throws {
+        let setup = try Setup(saved: false, script: Self.succeeding)
+        defer { setup.fixture.cleanUp() }
+        let engine = FakeEngine(startErrors: [.tooManyVMs, .tooManyVMs])
+        let pool = VMSlotPool(count: 2)
+        let slot = try #require(pool.acquireForMaintenance())
+        let jobRunner = Self.impatientRunner(setup, engine: engine, slots: pool) { sleep in
+            if sleep == 2 { pool.release(slot) }
+        }
+        let result = await jobRunner.run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(engine.machines.prefix(3).map { $0.calls.first } == [.start, .start, .start])
+        #expect(pool.freeCount == 2)
+    }
+
+    @Test func aJobCancelledAsTheImageBuildEndsTakesNoSlot() async throws {
+        let setup = try Setup(saved: false, script: Self.succeeding)
+        defer { setup.fixture.cleanUp() }
+        let slot = try #require(setup.pool.acquireForMaintenance())
+        let stop = StopFlag()
+        let jobRunner = Self.impatientRunner(setup, engine: setup.engine, slots: setup.pool) { [pool = setup.pool] sleep in
+            guard sleep == 2 else { return }
+            stop.set(.guestStopped)
+            pool.release(slot)
+        }
+        let result = await jobRunner.run(Self.archive(), cancelled: { stop.value != nil }, stopReason: { "stopped" })
+        #expect(result == JobResult(status: .cancelled, failureReason: "stopped"))
+        #expect(setup.engine.machines.isEmpty)
+        #expect(setup.pool.freeCount == 1)
+    }
+
+    /// The wait counts from the look that finds the build gone: a job that got the slot first must not end it.
+    @Test func aWaitForRoomStartsWhenTheImageBuildEnds() {
+        let start = ContinuousClock.now
+        var wait = VMJobRunner.RoomWait(limit: .seconds(10), now: start)
+        let looks = [(false, 9), (true, 900), (false, 1800), (false, 1809), (false, 1810)]
+        let over = looks.map { wait.isOver(imageBuild: $0.0, now: start + .seconds($0.1)) }
+        #expect(over == [false, false, false, false, true])
     }
 
     @Test func slotsAreTakenLowestFirstAndGivenBack() {
