@@ -51,7 +51,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
             for line in await ExportKeychain.sweep(jobsDirectories: jobsDirectories, runner: runner) { logger.info("\(line)") }
             if let settings = configuration.vm {
                 // VM builds: every job in a fresh VM, as many at once as there are slots.
-                let host = VMHost(settings: settings, runner: runner)
+                let host = VMHost(settings: settings, workDirectory: work, runner: runner)
                 for line in VMMaintenance.sweep(storage: host.storage) { logger.info("\(line)") }
                 do { try await GuestKeys.ensure(storage: host.storage, runner: runner) } catch {
                     logger.error("could not create the key for VM guests: \(error)")

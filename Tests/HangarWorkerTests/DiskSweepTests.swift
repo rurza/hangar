@@ -293,6 +293,24 @@ private struct Disk {
         #expect(try Data(contentsOf: URL(fileURLWithPath: link)) == Data(count: 64))
     }
 
+    /// A copy of Xcode for an image build that was killed goes; one being used stays, and counts for nothing, since it
+    /// shares its blocks with the Xcode it is a clone of.
+    @Test func aLeftoverCopyOfXcodeGoes() async throws {
+        let disk = try Disk()
+        defer { disk.cleanUp() }
+        try disk.file("work/.xcode-copies/xcode-27.2/Xcode.app/Contents/version.plist")
+        try disk.file("work/.xcode-copies/xcode-27.2/\(VMPartialLock.fileName)")
+        try disk.file("work/.xcode-copies/xcode-27.3/Xcode.app/Contents/big", bytes: 3_000_000)
+        try disk.file("work/other", bytes: 1_000_000)
+        let lock = try VMPartialLock(disk.path("work/.xcode-copies/xcode-27.3"))
+        defer { lock.release() }
+        let summary = await sweeper(disk).sweepQuietly(runningJobIDs: [], xcodesNeeded: nil)
+        #expect(summary.removed == ["copy of Xcode for xcode-27.2"] && summary.failures.isEmpty)
+        #expect(!disk.exists("work/.xcode-copies/xcode-27.2") && disk.exists("work/.xcode-copies/xcode-27.3/Xcode.app"))
+        let usage = try #require(summary.usage)
+        #expect(usage.totalGB > 0.0009 && usage.totalGB < 0.0011)
+    }
+
     @Test func aLongSweepLineNamesTheFirstFewAndCountsTheRest() {
         var summary = DiskSweeper.Summary()
         summary.removed = (1...4300).map { "temporary hangar-api-\($0)" }

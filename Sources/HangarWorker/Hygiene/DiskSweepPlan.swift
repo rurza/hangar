@@ -81,6 +81,14 @@ public enum DiskSweepPlan {
         }
     }
 
+    /// The copies of Xcode in the work directory whose image build ended without deleting them.
+    public static func xcodeCopies(in workDirectory: String, context: SweepContext) -> [SweepRemoval] {
+        let copies = standardized(workDirectory) + "/" + XcodeCopy.directoryName
+        return entries(copies).filter { VMPartialLock.isAbandoned(copies + "/" + $0, now: context.now) }.map {
+            SweepRemoval(label: "copy of Xcode for \($0)", path: copies + "/" + $0, root: copies)
+        }
+    }
+
     // MARK: Workspaces
 
     /// The cached checkouts under each `workspaces` directory. A Mac with VM builds never uses them: they all go,

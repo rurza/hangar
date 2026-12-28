@@ -12,7 +12,7 @@ import HangarCore
 ///
 /// Clones stay on one volume, and VM storage is usually a volume of its own; the work directory is on the one with
 /// `/Applications`. Deleted once the VM has the bundle. What a killed build leaves is swept (`VMPartialLock`).
-final class XcodeCopy: Sendable {
+public final class XcodeCopy: Sendable {
     /// Hidden, so Spotlight and Xcode's own tools do not find a second Xcode there.
     static let directoryName = ".xcode-copies"
     /// Room for an Xcode copied in full, its files no longer compressed.
@@ -27,7 +27,7 @@ final class XcodeCopy: Sendable {
         self.lock = lock
     }
 
-    static func directory(for image: String, workDirectory: String) -> String {
+    public static func directory(for image: String, workDirectory: String) -> String {
         workDirectory + "/" + directoryName + "/" + image
     }
 

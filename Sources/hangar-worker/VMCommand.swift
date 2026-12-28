@@ -31,17 +31,24 @@ struct VMCommand: AsyncParsableCommand {
         func dataDirectory() -> String {
             (try? WorkerConfiguration.load(from: config))?.dataDirectory ?? defaultSupportDirectory
         }
+
+        func workDirectory() -> String {
+            (try? WorkerConfiguration.load(from: config))?.resolvedWorkDirectory
+                ?? WorkerConfiguration.defaultWorkDirectory(for: defaultSupportDirectory, home: NSHomeDirectory())
+        }
     }
 
     /// Ctrl-C or SIGTERM during an import or a build deletes what it assembled (the VM, in this process, ends with
-    /// it), so an interrupted run leaves nothing behind.
-    static func removeOnInterrupt(_ path: String) -> [any DispatchSourceSignal] {
+    /// it), so an interrupted run leaves nothing behind; what a tool still writes for a moment, the worker sweeps.
+    static func removeOnInterrupt(_ paths: String...) -> [any DispatchSourceSignal] {
         [SIGINT, SIGTERM].map { number in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
             source.setEventHandler {
-                try? FileManager.default.removeItem(atPath: path)
-                FileHandle.standardError.write(Data("interrupted; removed \(path)\n".utf8))
+                for path in paths where FileManager.default.fileExists(atPath: path) {
+                    try? FileManager.default.removeItem(atPath: path)
+                    FileHandle.standardError.write(Data("interrupted; removed \(path)\n".utf8))
+                }
                 Darwin.exit(130)
             }
             source.resume()
@@ -198,7 +205,8 @@ struct VMCommand: AsyncParsableCommand {
 
             func run() async throws {
                 let settings = location.settings()
-                let host = VMHost(settings: settings)
+                let work = location.workDirectory()
+                let host = VMHost(settings: settings, workDirectory: work)
                 let builder = VMImageBuilder(host: host, progress: VMCommand.say)
                 let xcode = xcode ?? VMSetupXcode.find()?.path ?? "/Applications/Xcode.app"
                 let bases = host.images().map(\.metadata)
@@ -213,7 +221,8 @@ struct VMCommand: AsyncParsableCommand {
                 guard !VMPartialLock.heldPartials(in: host.storage).contains(partialName) else {
                     throw VMCommand.fail("\(VMImageBuildError.beingBuilt(partialName))")
                 }
-                let signals = VMCommand.removeOnInterrupt(host.storage.partialImage(partialName).path)
+                let signals = VMCommand.removeOnInterrupt(
+                    host.storage.partialImage(partialName).path, XcodeCopy.directory(for: partialName, workDirectory: work))
                 defer { signals.forEach { $0.cancel() } }
                 let image: VMImage
                 do {

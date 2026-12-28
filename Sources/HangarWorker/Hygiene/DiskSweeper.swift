@@ -93,6 +93,7 @@ public final class DiskSweeper: Sendable {
         var removals = DiskSweepPlan.temporary(
             systemTemporary: locations.systemTemporary, jobTemporaryRoot: locations.jobTemporaryRoot, context: context)
         removals += DiskSweepPlan.jobDirectories(in: locations.jobsDirectories, context: context)
+        removals += DiskSweepPlan.xcodeCopies(in: locations.workDirectory, context: context)
         removals += DiskSweepPlan.workspaces(
             in: locations.workspaceDirectories, vmBuilds: locations.vm != nil, context: context)
         // Images and slots go only while the sweep holds every slot: no job runs and no state is being saved.
@@ -173,7 +174,11 @@ public final class DiskSweeper: Sendable {
                 }
             }
         }
-        let rest = [locations.storage?.root, locations.workDirectory, locations.dataDirectory].compactMap { $0 } + temporary
+        // A copy of Xcode shares its blocks with the Mac's own, which is not Hangar's.
+        let directories = Set([locations.workDirectory, locations.dataDirectory]).sorted().flatMap { directory in
+            DiskSweepPlan.entries(directory).filter { $0 != XcodeCopy.directoryName }.map { directory + "/" + $0 }
+        }
+        let rest = [locations.storage?.root].compactMap { $0 } + directories + temporary
         let groups: [(String, [String])] = [
             ("VM images", images),
             ("Saved VM states", slots),
