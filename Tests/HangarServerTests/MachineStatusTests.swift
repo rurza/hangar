@@ -117,9 +117,26 @@ import Testing
             == "true | Xcode 27.3 has no VM image yet | null | The worker builds one once you resume builds.")
         let failed = try drift(#"{"state": "failed", "xcode": "27.3", "error": "the guest said no", "nextAttemptAt": "2026-12-28T10:15:00Z"}"#)
         #expect(failed.hasPrefix("false | The VM image for Xcode 27.3 could not be built | sudo hw vm setup | The guest said no. The worker tries again at "))
+        // Where `vm setup` would fail for the same reason, it is not offered.
+        #expect(try drift(#"{"state": "failed", "xcode": "27.3", "error": "only 40 GB free", "setupHelps": false}"#)
+            == "false | The VM image for Xcode 27.3 could not be built | null | Only 40 GB free. The worker looks again every minute.")
         // The checklist does not say it twice.
         #expect(try Self.run(#"{"slots": 1, "imageBuild": {"state": "building"}, "checks": [{"id": "imageBuild"}, {"id": "image"}]}"#,
             "vmChecklist(input).rows.map((row) => row.id).join()") == "image")
+    }
+
+    @Test func anXcodeThatNeedsTheOwnerShowsTheCommand() throws {
+        let notes = try Self.run(#"""
+            {"xcodes": [
+              {"version": "27.3", "build": "17D10"},
+              {"version": "27.4", "build": "17E1", "problem": {"state": "license", "detail": "needs its license accepted by an administrator", "command": "sudo x -license accept"}},
+              {"version": "27.5", "build": "17F1", "problem": {"state": "preparing", "detail": "is being prepared by the worker (its first launch)"}}],
+             "vm": {"slots": 1}}
+            """#, "xcodeProblems(input).map((p) => `${p.progress} | ${p.title} | ${p.command}`).join('\\n')")
+        #expect(notes == """
+            false | Xcode 27.4 needs its license accepted by an administrator | sudo x -license accept
+            true | Xcode 27.5 is being prepared by the worker (its first launch) | null
+            """)
     }
 
     @Test func aVMMacSaysWhatItsArchivesSignWith() throws {

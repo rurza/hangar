@@ -30,6 +30,7 @@ struct Machines: AsyncParsableCommand {
                     state += build.state == VMImageBuildInfo.failed
                         ? ", Xcode \(build.xcode) image failed" : ", making Xcode \(build.xcode) image"
                 }
+                for xcode in report?.xcodes ?? [] where xcode.problem != nil { state += ", Xcode \(xcode.version) not ready" }
                 return [
                     machine.name,
                     state,

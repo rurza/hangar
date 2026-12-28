@@ -155,8 +155,8 @@ function xcodeDrift(report, { paused = false, now = new Date() } = {}) {
         : 'The worker looks again every minute. ';
       return {
         title: `The VM image for Xcode ${making.xcode} could not be built`,
-        note: `${sentence(making.error || 'Unknown error')} ${retry}To do it by hand, pause builds and run:`,
-        command: vm.setupCommand ?? null, progress: false,
+        note: `${sentence(making.error || 'Unknown error')} ${retry.trim()}${making.setupHelps === false ? '' : ' To do it by hand, pause builds and run:'}`,
+        command: making.setupHelps === false ? null : vm.setupCommand ?? null, progress: false,
       };
     }
     if (making.state === 'savingStates') {
@@ -186,6 +186,24 @@ function xcodeDrift(report, { paused = false, now = new Date() } = {}) {
       : 'The worker builds one by itself within a few minutes. If this is still here in half an hour, pause builds and run this (about 10 minutes; the worker restarts at the end):',
     command, progress: false,
   };
+}
+
+/**
+ * The Mac's own Xcodes that cannot be used right now (`report.xcodes[].problem`), as notes like `xcodeDrift`'s:
+ * `{ title, note, command, progress }`, with the exact command when only the owner can fix it.
+ */
+function xcodeProblems(report) {
+  const effect = report?.vm
+    ? 'Archives that this Mac would export with it wait or go to another Mac.'
+    : 'Builds that would use it wait or go to another Mac.';
+  return (report?.xcodes ?? []).filter((xcode) => xcode.problem).map(({ version, problem }) => {
+    const progress = problem.state === 'installing' || problem.state === 'preparing';
+    return {
+      title: `Xcode ${version} ${problem.detail || 'cannot be used'}`,
+      note: problem.command ? `${effect} Run this in Terminal on this Mac; the worker notices by itself:` : effect,
+      command: problem.command ?? null, progress,
+    };
+  });
 }
 
 const attemptTime = new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit' });
@@ -226,4 +244,4 @@ function joinList(items) {
   return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
-export { buildUserWarning, deployMachineLine, isOnline, isServerMac, loadText, pauseButtonLabel, pauseToast, vmChecklist, vmLine, vmSigningLine, xcodeDrift };
+export { buildUserWarning, deployMachineLine, isOnline, isServerMac, loadText, pauseButtonLabel, pauseToast, vmChecklist, vmLine, vmSigningLine, xcodeDrift, xcodeProblems };

@@ -8,6 +8,7 @@ import {
 } from '../ui.js';
 import {
   buildUserWarning, isOnline, isServerMac, loadText, pauseButtonLabel, pauseToast, vmChecklist, vmLine, vmSigningLine, xcodeDrift,
+  xcodeProblems,
 } from '../machine-status.js';
 import { platformName } from '../workflow-summary.js';
 import { diskUsageText } from '../disk-usage.js';
@@ -315,6 +316,7 @@ function reportView(machine, jobInfo, signing) {
         activity,
         h('p', { class: 'card-detail' }, load.detail))),
     report.vm ? vmView(report.vm, machine.vmBuilds) : null,
+    xcodeProblems(report).map(driftView),
     driftView(xcodeDrift(report, { paused: machine.paused })),
     // Once VM builds are ready; until then the checklist is the one thing to act on.
     (report.vm?.slots ?? 0) > 0 ? vmSigningView(vmSigningLine(report.vm, signing)) : null,
