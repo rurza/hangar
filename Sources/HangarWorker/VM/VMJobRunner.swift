@@ -21,7 +21,8 @@ public struct VMJobRunner: JobRunning {
     public var cancelGrace: Duration = .seconds(60)
     /// A job still running after this is cancelled, then its VM stopped (`vm.jobTimeoutMinutes`).
     public var jobTimeout: Duration
-    /// How long a job waits for a slot that is busy (its state being saved again) before it fails.
+    /// How long a job waits for a slot that is busy (its state being saved again) before it fails. The time an image
+    /// build takes does not count: that ends by itself, and the job then gets its slot.
     public var slotWait: Duration = .seconds(900)
     /// How often a job whose VM could not start because two VMs already run tries again.
     public var roomRetry: Duration = .seconds(30)
@@ -96,9 +97,8 @@ public struct VMJobRunner: JobRunning {
         let jobID = assignment.job.id
         let metadata: Logger.Metadata = ["job": "\(jobID)"]
         if let problem = readiness() { return await fail(jobID, "VM builds are not ready on \(host.machineName): \(problem)") }
-        guard let image = host.image(forXcode: assignment.workflow.xcode) else {
-            return await fail(jobID, "\(host.machineName) has no VM image with Xcode \(assignment.workflow.xcode): build one with `hangar-worker vm image build`")
-        }
+        let missingImage = "\(host.machineName) has no VM image with Xcode \(assignment.workflow.xcode) or newer; the worker builds one for the Xcode in /Applications by itself (see Machines), and `hangar-worker vm image build` does it by hand"
+        guard host.image(forXcode: assignment.workflow.xcode) != nil else { return await fail(jobID, missingImage) }
         let free = VMVolume.freeGB(at: host.storage.root)
         let needed = Double(host.settings.floorGB + host.settings.jobReserveGB)
         guard free >= needed else {
@@ -125,14 +125,21 @@ public struct VMJobRunner: JobRunning {
         }
         // A slot can be held for a minute while its state is saved again; the job waits for it.
         var acquired = slots.acquire()
-        let slotDeadline = ContinuousClock.now + slotWait
+        var slotDeadline = ContinuousClock.now + slotWait
         while acquired == nil, ContinuousClock.now < slotDeadline, !cancelled() {
+            if imageBuildTakesRoom { slotDeadline = ContinuousClock.now + slotWait }
             try? await host.clock.sleep(for: .seconds(1))
             acquired = slots.acquire()
         }
         guard let slot = acquired else {
             if cancelled() { return await finish(jobID, JobResult(status: .cancelled, failureReason: stopReason())) }
             return await fail(jobID, "every VM slot on \(host.machineName) stayed busy for \(slotWait)")
+        }
+        // Picked only now: while the job waited, an image build may have finished and the disk sweep, which holds every
+        // slot meanwhile, may have removed the old image.
+        guard let image = host.image(forXcode: assignment.workflow.xcode) else {
+            slots.release(slot)
+            return await fail(jobID, missingImage)
         }
         let job = host.storage.job(jobID)
         var stale = false
@@ -202,13 +209,19 @@ public struct VMJobRunner: JobRunning {
         return result
     }
 
+    /// Whether an image build, this worker's or a `vm image build` in another process, has a VM the job waits for.
+    private var imageBuildTakesRoom: Bool {
+        slots.maintenanceCount > 0 || VMPartialLock.heldPartials(in: host.storage).isEmpty == false
+    }
+
     /// Boots the job's VM. While this Mac already runs two macOS VMs (one of them perhaps the owner's), the slot
     /// counts as busy: it tries again every `roomRetry` until `slotWait` has passed or the job is cancelled.
     func bootWaitingForRoom(
         image: VMImage, slot: Int, job: VMJobDirectory, user: String, cancelled: @Sendable () -> Bool
     ) async throws -> RunningVM {
-        let deadline = ContinuousClock.now + slotWait
+        var deadline = ContinuousClock.now + slotWait
         while true {
+            if imageBuildTakesRoom { deadline = ContinuousClock.now + slotWait }
             do {
                 return try await launcher.bootJob(image: image, slot: slot, job: job, user: user)
             } catch VMError.tooManyVMs where ContinuousClock.now < deadline && !cancelled() {
@@ -410,35 +423,4 @@ public struct VMJobRunner: JobRunning {
         await JobRunner.reportFinish(jobID: jobID, result, connection: connection, clock: host.clock, logger: logger)
         return result
     }
-}
-
-/// Which slots are free. Shared by the job runner and the slot preparation at start-up.
-public final class VMSlotPool: Sendable {
-    private let busy: Mutex<Set<Int>>
-    public let count: Int
-
-    public init(count: Int) {
-        self.count = count
-        busy = Mutex([])
-    }
-
-    /// The lowest free slot, now taken; nil when all are busy.
-    public func acquire() -> Int? {
-        busy.withLock { busy in
-            guard let slot = (0..<count).first(where: { !busy.contains($0) }) else { return nil }
-            busy.insert(slot)
-            return slot
-        }
-    }
-
-    /// Takes `slot` if it is free.
-    public func acquire(_ slot: Int) -> Bool {
-        busy.withLock { $0.insert(slot).inserted }
-    }
-
-    public func release(_ slot: Int) {
-        _ = busy.withLock { $0.remove(slot) }
-    }
-
-    public var freeCount: Int { busy.withLock { count - $0.count } }
 }
