@@ -20,6 +20,7 @@ private final class Mac: Sendable {
         var outcomes: [Outcome] = []
         var orders: [VMImageKeeper.Order] = []
         var saved: [String] = []
+        var imported: [String] = []
         var freeGB = 500.0
         var problem: String?
         var recordDuringBuild: VMImageKeeper.Record?
@@ -28,13 +29,21 @@ private final class Mac: Sendable {
 
     let fixture: VMFixture
     let pool: VMSlotPool
+    /// The macOS of the base image this Hangar pins, and this Mac's own.
+    let pinned: String
+    let hostMacOS: String
     private let state = Mutex(State())
     private let keeperBox = Mutex<VMImageKeeper?>(nil)
     var applications: String { fixture.root + "/Applications" }
     var recordPath: String { fixture.storage.images + "/" + VMImageKeeper.Record.fileName }
 
     /// Xcode 27.2 has its image; the App Store then brings 27.3.
-    init(slots: Int = 2, xcode: (String, String)? = ("27.3", "17D50"), base: Bool = true) throws {
+    init(
+        slots: Int = 2, xcode: (String, String)? = ("27.3", "17D50"), base: Bool = true, pinned: String = "26.6.2",
+        hostMacOS: String = "27.3.1"
+    ) throws {
+        self.pinned = pinned
+        self.hostMacOS = hostMacOS
         fixture = try VMFixture()
         pool = VMSlotPool(count: slots)
         for slot in 0..<slots { try fixture.saveSlot(slot) }
@@ -47,6 +56,7 @@ private final class Mac: Sendable {
     var orders: [VMImageKeeper.Order] { state.withLock { $0.orders } }
     /// "xcode-27.3 0" for each slot state saved.
     var saved: [String] { state.withLock { $0.saved } }
+    var imported: [String] { state.withLock { $0.imported } }
     var recordDuringBuild: VMImageKeeper.Record? { state.withLock { $0.recordDuringBuild } }
     var infoDuringBuild: VMImageBuildInfo? { state.withLock { $0.infoDuringBuild } }
 
@@ -88,7 +98,13 @@ private final class Mac: Sendable {
                     try markSaved(image, slot)
                 },
                 freeGB: { [unowned self] in state.withLock { $0.freeGB } },
-                problem: { [unowned self] in state.withLock { $0.problem } }),
+                problem: { [unowned self] in state.withLock { $0.problem } },
+                pinnedBase: OCIReference("ghcr.io/acme/vanilla:\(pinned)@sha256:" + String(repeating: "a", count: 64)),
+                importBase: { [unowned self] reference, name, _ in
+                    state.withLock { $0.imported.append(name) }
+                    try fixture.addImage(name, xcode: nil, build: nil, buildUser: nil, created: 200, macOS: reference.tag!)
+                },
+                hostMacOS: hostMacOS),
             now: { [unowned self] in state.withLock { $0.now } })
     }
 
@@ -194,8 +210,8 @@ private struct BuildFailed: Error, CustomStringConvertible { var description: St
         let mac = try Mac(base: why != "no base")
         defer { mac.cleanUp() }
         if why != "no server yet" { mac.keeper.heard(paused: why == "paused") }
-        // 6 for the image, 2 slots of 8, a job of 20 beside it and the floor of 20 make 62; simulators for iOS 17 more.
-        if why == "low disk" { mac.setFree(78) }
+        // 6 for the image, 2 slots of 8, a job of 20 in each and the floor of 20 make 82; simulators for iOS 17 more.
+        if why == "low disk" { mac.setFree(98) }
         if why == "not ready" { mac.setProblem("the network filter is not loaded") }
         await mac.run(minutes: 5)
         #expect(mac.orders.isEmpty)
@@ -203,9 +219,9 @@ private struct BuildFailed: Error, CustomStringConvertible { var description: St
         switch why {
         case "low disk":
             #expect(mac.keeper.info?.state == "failed")
-            #expect(mac.keeper.info?.error == "only 78 GB free for VMs, and the image needs 79 GB (with the floor of 20 GB)")
+            #expect(mac.keeper.info?.error == "only 98 GB free for VMs, and the image needs 99 GB (with the floor of 20 GB)")
             // The sweep or the owner made room.
-            mac.setFree(79)
+            mac.setFree(99)
             await mac.run(minutes: 3)
             #expect(mac.orders.count == 1)
         case "no base": #expect(mac.keeper.info?.error?.hasPrefix("there is no base macOS image") == true)
@@ -325,10 +341,76 @@ private struct BuildFailed: Error, CustomStringConvertible { var description: St
         #expect(mac.orders.count == 1)
     }
 
-    /// At start (a macOS update made them stale) and without a word from the server, as before.
+    /// The new Xcode does not run on the base image's macOS, and this Hangar pins a newer one.
+    @Test func aBaseImageTooOldForTheXcodeIsReplacedFirst() async throws {
+        let mac = try Mac(xcode: nil, pinned: "27.0")
+        defer { mac.cleanUp() }
+        try mac.install("27.4", "17E10", minimumMacOS: "26.7")
+        mac.keeper.heard(paused: false)
+        await mac.run(minutes: 5)
+        #expect(mac.imported == ["vanilla-27.0"])
+        #expect(mac.orders.map(\.base) == ["vanilla-27.0"])
+        #expect(mac.keeper.info == nil)
+    }
+
+    /// Nothing to import: say so at once, and copy no Xcode every two hours for nothing.
+    @Test(arguments: [
+        ("26.6.2", "27.3.1", "Xcode 27.4 needs macOS 27.0, and the base image vanilla-26.6.2 has 26.6.2 (25G83): this version of Hangar has no newer one."),
+        ("27.4", "27.3.1", "Xcode 27.4 needs macOS 27.0, and the base image vanilla-26.6.2 has 26.6.2 (25G83): the newer one has macOS 27.4, which this Mac cannot run"),
+    ])
+    func withoutANewerBaseNothingIsTried(pinned: String, hostMacOS: String, reason: String) async throws {
+        let mac = try Mac(xcode: nil, pinned: pinned, hostMacOS: hostMacOS)
+        defer { mac.cleanUp() }
+        try mac.install("27.4", "17E10", minimumMacOS: "27.0")
+        mac.keeper.heard(paused: false)
+        await mac.run(minutes: 5)
+        #expect(mac.orders.isEmpty && mac.imported.isEmpty)
+        let info = try #require(mac.keeper.info)
+        #expect(info.state == "failed" && info.setupHelps == false && info.failures == 0)
+        #expect(info.error?.hasPrefix(reason) == true, "\(info.error ?? "")")
+    }
+
+    /// A copy that was interrupted for good: a job waiting for its image must hear that it is not coming.
+    @Test func anXcodeThatIsNeverCompleteIsReported() async throws {
+        let mac = try Mac(xcode: nil)
+        defer { mac.cleanUp() }
+        try mac.install("27.4", "17E10", complete: false)
+        mac.keeper.heard(paused: false)
+        await mac.run(minutes: 59)
+        #expect(mac.keeper.info?.state == "waiting")
+        await mac.run(minutes: 3)
+        #expect(mac.keeper.info?.state == "failed" && mac.keeper.info?.error?.contains("is not completely installed") == true)
+    }
+
+    /// The owner wants the Mac quiet: no VM boots to save a state, also not before the server has said whether it is.
+    @Test func aPausedMacSavesNoSlotStates() async throws {
+        let mac = try Mac(xcode: ("27.2", "17C52"))
+        defer { mac.cleanUp() }
+        #expect(!mac.keeper.postponeSlotState())
+        try mac.fixture.saveSlot(0, hostBuild: "25G10")
+        await mac.run(minutes: 1)
+        mac.keeper.heard(paused: true)
+        await mac.run(minutes: 5)
+        #expect(mac.saved.isEmpty)
+        mac.keeper.heard(paused: false)
+        await mac.run(minutes: 1)
+        #expect(mac.saved == ["xcode-27.2 0"])
+        // A job that was still running when builds were paused leaves its slot stale.
+        mac.keeper.heard(paused: true)
+        try mac.fixture.saveSlot(1, hostBuild: "25G10")
+        #expect(mac.keeper.postponeSlotState())
+        await mac.run(minutes: 1)
+        #expect(mac.saved.count == 1)
+        mac.keeper.heard(paused: false)
+        await mac.run(minutes: 1)
+        #expect(mac.saved == ["xcode-27.2 0", "xcode-27.2 1"])
+    }
+
+    /// At start: a macOS update made them stale.
     @Test func staleSlotStatesAreSavedAsSlotsComeFree() async throws {
         let mac = try Mac(xcode: ("27.2", "17C52"))
         defer { mac.cleanUp() }
+        mac.keeper.heard(paused: false)
         for slot in 0..<2 { try mac.fixture.saveSlot(slot, hostBuild: "25G10") }
         #expect(mac.pool.acquire(0))
         await mac.run(minutes: 2)

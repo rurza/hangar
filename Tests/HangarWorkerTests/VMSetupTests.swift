@@ -157,8 +157,8 @@ import Testing
 
     @Test func theBudgetCountsWhatIsStillToMake() {
         let settings = VMSettings(storage: "/x", slots: 2, memoryGB: 8)
-        #expect(VMSetup.requiredFreeGB(settings: settings, needsBaseImage: true, needsJobImage: true) == 26 + 6 + 16 + 15 + 20)
-        #expect(VMSetup.requiredFreeGB(settings: settings, needsBaseImage: false, needsJobImage: false) == 16 + 15 + 20)
+        #expect(VMSetup.requiredFreeGB(settings: settings, needsBaseImage: true, needsJobImage: true) == 26 + 6 + 16 + 30 + 20)
+        #expect(VMSetup.requiredFreeGB(settings: settings, needsBaseImage: false, needsJobImage: false) == 16 + 30 + 20)
     }
 
     @Test func theTargetIsTheInvokersLaunchAgent() throws {

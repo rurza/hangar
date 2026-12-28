@@ -200,9 +200,12 @@ struct VMCommand: AsyncParsableCommand {
                 let settings = location.settings()
                 let host = VMHost(settings: settings)
                 let builder = VMImageBuilder(host: host, progress: VMCommand.say)
-                let from = from ?? VMSetupFacts.newestBaseImage(in: host.images().map(\.metadata))?.name
-                    ?? "vanilla-" + VMSetup.defaultGuestMacOS
                 let xcode = xcode ?? VMSetupXcode.find()?.path ?? "/Applications/Xcode.app"
+                let bases = host.images().map(\.metadata)
+                let from = from
+                    ?? (VMSetupFacts.newestBaseImage(in: bases, needing: VMImageBuilder.minimumMacOS(at: xcode))
+                        ?? VMSetupFacts.newestBaseImage(in: bases))?.name
+                    ?? "vanilla-" + VMSetup.defaultGuestMacOS
                 let partialName = name ?? ((try? VMImageBuilder.xcodeVersion(at: xcode)).map {
                     VMImageBuilder.defaultName(version: $0.version, build: $0.build, storage: host.storage)
                 } ?? "")

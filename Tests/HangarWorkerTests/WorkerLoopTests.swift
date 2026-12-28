@@ -457,7 +457,8 @@ private final class FakeUpdater: WorkerUpdating {
                 defer { ended.withLock { $0 = true } }
                 try await Task.sleep(for: .seconds(3600))
             },
-            freeGB: { 500 }, problem: { nil }))
+            freeGB: { 500 }, problem: { nil }, importBase: { _, _, _ in }, hostMacOS: "27.3.1"))
+        keeper.heard(paused: false)
         let update = HeartbeatResponse(workerUpdate: WorkerUpdate(sha256: String(repeating: "e", count: 64)))
         let connection = ScriptedConnection(heartbeatResponses: [HeartbeatResponse(), update])
         let updater = FakeUpdater()

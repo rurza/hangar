@@ -80,11 +80,15 @@ public struct VMImageBuildInfo: Codable, Equatable, Sendable {
     public var startedAt: Date?
     /// When the worker tries again; nil when something else has to change first (free space).
     public var nextAttemptAt: Date?
+    /// False when `vm setup` by hand would fail for the same reason (no space, a macOS too old), so it is not offered;
+    /// nil from an older worker, and when it may help.
+    public var setupHelps: Bool?
 
     public init(
         state: String, xcode: String, xcodeBuild: String? = nil, error: String? = nil, failures: Int = 0,
-        startedAt: Date? = nil, nextAttemptAt: Date? = nil
+        startedAt: Date? = nil, nextAttemptAt: Date? = nil, setupHelps: Bool? = nil
     ) {
+        self.setupHelps = setupHelps
         self.state = state
         self.xcode = xcode
         self.xcodeBuild = xcodeBuild
@@ -95,7 +99,7 @@ public struct VMImageBuildInfo: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case state, xcode, xcodeBuild, error, failures, startedAt, nextAttemptAt
+        case state, xcode, xcodeBuild, error, failures, startedAt, nextAttemptAt, setupHelps
     }
 
     public init(from decoder: any Decoder) throws {
@@ -107,6 +111,7 @@ public struct VMImageBuildInfo: Codable, Equatable, Sendable {
         failures = try container.decodeIfPresent(Int.self, forKey: .failures) ?? 0
         startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
         nextAttemptAt = try container.decodeIfPresent(Date.self, forKey: .nextAttemptAt)
+        setupHelps = try container.decodeIfPresent(Bool.self, forKey: .setupHelps)
     }
 
     /// The image is on its way: a job for its Xcode waits for it rather than fails or builds with another.
@@ -143,12 +148,19 @@ public struct VMReport: Codable, Equatable, Sendable {
     /// The image being made for a new Xcode, or why it was not; nil when every Xcode the worker looks after has one,
     /// and from an older worker, which makes none.
     public var imageBuild: VMImageBuildInfo?
+    /// The free space the worker asks for before it starts a job while no other runs (`floorGB` + `jobReserveGB`), and
+    /// what to add for every job already running, which may still grow by that much. Nil from an older worker.
+    public var jobMinimumFreeGB: Double?
+    public var jobReserveGB: Double?
 
     public init(
         slots: Int, configuredSlots: Int, freeSlots: Int, storageFreeGB: Double, networkFilter: Bool,
         problem: String? = nil, images: [VMImageInfo] = [], ownIdentity: Bool = false, checks: [VMCheck] = [],
-        setupCommand: String? = nil, heldSlots: Int = 0, imageBuild: VMImageBuildInfo? = nil
+        setupCommand: String? = nil, heldSlots: Int = 0, imageBuild: VMImageBuildInfo? = nil,
+        jobMinimumFreeGB: Double? = nil, jobReserveGB: Double? = nil
     ) {
+        self.jobMinimumFreeGB = jobMinimumFreeGB
+        self.jobReserveGB = jobReserveGB
         self.heldSlots = heldSlots
         self.imageBuild = imageBuild
         self.ownIdentity = ownIdentity
@@ -165,7 +177,7 @@ public struct VMReport: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case slots, configuredSlots, freeSlots, storageFreeGB, networkFilter, problem, images, ownIdentity, checks
-        case setupCommand, heldSlots, imageBuild
+        case setupCommand, heldSlots, imageBuild, jobMinimumFreeGB, jobReserveGB
     }
 
     public init(from decoder: any Decoder) throws {
@@ -182,6 +194,8 @@ public struct VMReport: Codable, Equatable, Sendable {
         setupCommand = try container.decodeIfPresent(String.self, forKey: .setupCommand)
         heldSlots = try container.decodeIfPresent(Int.self, forKey: .heldSlots) ?? 0
         imageBuild = try container.decodeIfPresent(VMImageBuildInfo.self, forKey: .imageBuild)
+        jobMinimumFreeGB = try container.decodeIfPresent(Double.self, forKey: .jobMinimumFreeGB)
+        jobReserveGB = try container.decodeIfPresent(Double.self, forKey: .jobReserveGB)
     }
 
     /// The Xcode versions a job can get on this machine: those of its images, each once (two builds of one version may

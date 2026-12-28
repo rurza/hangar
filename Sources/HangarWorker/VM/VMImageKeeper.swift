@@ -14,11 +14,14 @@ import Synchronization
 ///   again after the copy.
 /// - A build takes a slot like a job, since macOS runs two macOS VMs at once. With every slot busy it reserves the next
 ///   one, so a queue of jobs cannot postpone it for ever; jobs meanwhile use the other slot and the images there are.
-/// - It starts only with room for the image, its slot states and the jobs beside it above the floor.
+/// - It starts only with room for the image, its slot states and a job in every slot above the floor.
+/// - An Xcode that needs a newer macOS than the base image has gets a newer base first: the one this Hangar pins by
+///   digest, imported as `vm image import` does. When that one is too old as well, nothing is tried; the report says so.
 /// - A failure is reported (`VMReport.imageBuild`) and tried again after 5, 15, 45 and then every 120 minutes. The count
 ///   is on disk before a build starts, so a worker that dies in one does not begin again at once, and is forgotten when
 ///   the Xcode changes.
-/// - On a paused Mac nothing new starts: its owner wants it quiet. A build already running ends, as a job does.
+/// - On a paused Mac nothing new starts, no slot state either: its owner wants it quiet. A build already running ends,
+///   as a job does. Until the server has answered once, the worker does not know whether it is paused.
 public final class VMImageKeeper: Sendable {
     /// Everything the keeper does to the outside, so its decisions can be tested without VMs.
     struct Work: Sendable {
@@ -29,6 +32,11 @@ public final class VMImageKeeper: Sendable {
         var freeGB: @Sendable () -> Double
         /// What else keeps VM builds from running (the network filter, the storage): nil when only the image is missing.
         var problem: @Sendable () -> String?
+        /// The base image this Hangar trusts: pinned by digest in its code, checked blob by blob on import.
+        var pinnedBase: OCIReference?
+        var importBase: @Sendable (_ reference: OCIReference, _ name: String, _ progress: @escaping @Sendable (String) -> Void) async throws -> Void
+        /// This Mac's macOS ("27.3.1"), which cannot run a newer one in a VM.
+        var hostMacOS: String
     }
 
     /// The image to build: the options are the newest job image's, so jobs find what they had.
@@ -57,6 +65,11 @@ public final class VMImageKeeper: Sendable {
     static let slotInterval: Duration = .seconds(5)
     static let stableFor: TimeInterval = 120
     static let buildTimeout: Duration = .seconds(3 * 3600)
+    static let importTimeout: Duration = .seconds(2 * 3600)
+    /// Booting a slot's clone, letting it settle and saving it takes a minute or two.
+    static let stateTimeout: Duration = .seconds(20 * 60)
+    /// An Xcode still without its main parts after this is not being installed any more.
+    static let incompleteFor: TimeInterval = 3600
     static let retryAfter: [TimeInterval] = [300, 900, 2700, 7200]
     /// Two VMs ran already, perhaps the owner's: not a failure.
     static let collisionRetry: TimeInterval = 300
@@ -71,6 +84,7 @@ public final class VMImageKeeper: Sendable {
         /// What the server last said; nil until it answered.
         var paused: Bool?
         var seen: (fingerprint: XcodeFingerprint, since: Date)?
+        var incompleteSince: Date?
         var notBefore: Date?
         /// When to go over the slot states next; nil when they are all saved.
         var statesDue: Date?
@@ -102,7 +116,16 @@ public final class VMImageKeeper: Sendable {
             },
             saveState: { try await VMLauncher(host: host).prepareSlot(image: $0, slot: $1, progress: $2) },
             freeGB: { VMVolume.freeGB(at: host.storage.root) },
-            problem: { doctor.problemBesidesImage() }))
+            problem: { doctor.problemBesidesImage() },
+            pinnedBase: OCIReference(VMImageImporter.defaultVanilla),
+            importBase: { reference, name, progress in
+                try await VMImageImporter(floorGB: host.settings.floorGB, progress: progress)
+                    .importImage(reference, as: name, into: host.storage)
+            },
+            hostMacOS: {
+                let version = ProcessInfo.processInfo.operatingSystemVersion
+                return "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+            }()))
     }
 
     // MARK: What others ask
@@ -112,6 +135,16 @@ public final class VMImageKeeper: Sendable {
 
     /// A heartbeat was answered. Nothing is built before one: until then the worker does not know it is paused.
     public func heard(paused: Bool) { state.withLock { $0.paused = paused } }
+
+    /// A job left its slot's saved state stale: on a paused Mac no VM boots to save it again, and the keeper does it once
+    /// builds are resumed. False when the job's runner may do it now.
+    public func postponeSlotState() -> Bool {
+        state.withLock { state in
+            guard state.paused == true else { return false }
+            state.statesDue = now()
+            return true
+        }
+    }
 
     /// Keeps the keeper from starting anything while the worker replaces itself; false when it is in the middle of
     /// something, and the update has to wait for that as it does for a job.
@@ -196,13 +229,19 @@ public final class VMImageKeeper: Sendable {
             set(info)
             return Self.interval
         }
-        let order: Order
-        switch plan(xcode, name: name, images: images) {
-        case .success(let made): order = made
-        case .failure(let blocked):
+        let incompleteSince = state.withLock { state in
+            state.incompleteSince = fingerprint.isComplete ? nil : (state.incompleteSince ?? now)
+            return state.incompleteSince
+        }
+        var plan = plan(xcode, name: name, images: images)
+        if let incompleteSince, now.timeIntervalSince(incompleteSince) >= Self.incompleteFor {
+            plan = .blocked("\(xcode.path) is not completely installed: install it again")
+        }
+        if case .blocked(let reason) = plan {
             // Looked at again every minute: nothing was tried, so nothing is counted.
             info.state = VMImageBuildInfo.failed
-            info.error = blocked.reason
+            info.error = reason
+            info.setupHelps = false
             set(info)
             return Self.interval
         }
@@ -214,6 +253,13 @@ public final class VMImageKeeper: Sendable {
         guard paused == false, fingerprint.isComplete, now.timeIntervalSince(since) >= Self.stableFor,
             notBefore.map({ $0 <= now }) ?? true
         else { return Self.interval }
+        if case .importBase(let reference, let base) = plan {
+            // No VM runs for this, so no slot is taken; the next look builds from it.
+            guard beginWork() else { return Self.interval }
+            defer { endWork() }
+            return await importBase(reference, as: base, xcode: xcode, info: info, before: failed) ? .seconds(1) : Self.interval
+        }
+        guard case .build(let order) = plan else { return Self.interval }
         guard let slot = pool.acquireForMaintenance() else { return Self.slotInterval }
         guard beginWork() else {
             pool.release(slot)
@@ -227,25 +273,49 @@ public final class VMImageKeeper: Sendable {
         return Self.interval
     }
 
-    private struct Blocked: Error { var reason: String }
+    private enum Plan {
+        case build(Order)
+        /// The base images there are have too old a macOS for the Xcode.
+        case importBase(OCIReference, name: String)
+        /// Something else has to change first.
+        case blocked(String)
+    }
 
-    private func plan(_ xcode: VMSetupXcode, name: String, images: [VMImageMetadata]) -> Result<Order, Blocked> {
-        guard let base = VMSetupFacts.newestBaseImage(in: images) else {
-            return .failure(Blocked(reason: "there is no base macOS image to build it from: run `\(WorkerCommandLine.current().vmSetup)`"))
+    private func plan(_ xcode: VMSetupXcode, name: String, images: [VMImageMetadata]) -> Plan {
+        guard let newest = VMSetupFacts.newestBaseImage(in: images) else {
+            return .blocked("there is no base macOS image to build it from: run `\(WorkerCommandLine.current().vmSetup)`")
         }
+        let base = VMSetupFacts.newestBaseImage(in: images, needing: xcode.minimumMacOS)
         let previous = images.filter(\.isJobImage).max { $0.createdAt < $1.createdAt }
         let size = previous.flatMap {
             try? FileManager.default.attributesOfItem(atPath: host.storage.image($0.name).disk)[.size] as? NSNumber
         }
         let order = Order(
-            base: base.name, xcodePath: xcode.path, name: name, platforms: Self.platforms(of: previous?.simulatorRuntimes ?? []),
+            base: (base ?? newest).name, xcodePath: xcode.path, name: name, platforms: Self.platforms(of: previous?.simulatorRuntimes ?? []),
             diskGB: max(VMImageBuilder.defaultDiskGB, Int(((size?.doubleValue ?? 0) / 1_000_000_000).rounded(.up))),
             homebrew: previous?.homebrew ?? false, metalToolchain: previous?.metalToolchain ?? false)
-        let needed = Self.requiredGB(order, settings: host.settings), free = Int(work.freeGB())
+        if base == nil, let reason = pinnedBaseProblem(xcode, newest: newest) { return .blocked(reason) }
+        let needed = Self.requiredGB(order, settings: host.settings) + (base == nil ? VMSetup.baseImageGB : 0)
+        let free = Int(work.freeGB())
         guard free >= needed else {
-            return .failure(Blocked(reason: "only \(free) GB free for VMs, and the image needs \(needed) GB (with the floor of \(host.settings.floorGB) GB)"))
+            return .blocked("only \(free) GB free for VMs, and the image needs \(needed) GB (with the floor of \(host.settings.floorGB) GB)")
         }
-        return .success(order)
+        guard base == nil, let pinned = work.pinnedBase else { return .build(order) }
+        return .importBase(pinned, name: "vanilla-" + (pinned.tag ?? "image"))
+    }
+
+    /// Why the pinned base does not help an Xcode that needs a newer macOS than `newest` has, or nil when it does. Only
+    /// the image pinned in this Hangar is ever imported unasked, so another one takes a newer Hangar.
+    private func pinnedBaseProblem(_ xcode: VMSetupXcode, newest: VMImageMetadata) -> String? {
+        let needs = xcode.minimumMacOS ?? "?"
+        let start = "Xcode \(xcode.version) needs macOS \(needs), and the base image \(newest.name) has \(newest.macOS): "
+        guard let pinned = work.pinnedBase, pinned.digest != nil, let tag = pinned.tag, !XcodeVersion.isOlder(tag, than: needs) else {
+            return start + "this version of Hangar has no newer one. Update Hangar once it does, or import one with `\(WorkerCommandLine.current().asWorker("vm", "image", "import", "<image>@sha256:<digest>"))`; the worker then goes on by itself"
+        }
+        guard !XcodeVersion.isOlder(work.hostMacOS, than: tag) else {
+            return start + "the newer one has macOS \(tag), which this Mac cannot run before it is updated from macOS \(work.hostMacOS)"
+        }
+        return nil
     }
 
     /// ["iOS 27.2", "iOS 26.4", "watchOS 27.0"] → ["iOS", "watchOS"]: the new Xcode's own version of each is downloaded.
@@ -253,19 +323,64 @@ public final class VMImageKeeper: Sendable {
         ["iOS", "watchOS", "tvOS", "visionOS"].filter { platform in runtimes.contains { $0.hasPrefix(platform + " ") } }
     }
 
-    /// What the image and its slot states add, room for the jobs that run beside the build, and the floor.
+    /// What the image and its slot states add, room for a job in every slot (they run beside the build, and in the slot
+    /// it held right after), and the floor.
     static func requiredGB(_ order: Order, settings: VMSettings) -> Int {
         VMSetup.jobImageGB + order.platforms.count * 17 + (order.metalToolchain ? 3 : 0) + (order.homebrew ? 1 : 0)
-            + settings.slots * settings.memoryGB + (settings.slots - 1) * settings.jobReserveGB + settings.floorGB
+            + settings.slots * settings.memoryGB + settings.slots * settings.jobReserveGB + settings.floorGB
     }
 
     private func build(_ order: Order, xcode: VMSetupXcode, slot: Int, info: VMImageBuildInfo, before: Record?) async {
+        logger.notice("Xcode \(xcode.version) (\(xcode.build)) has no VM image: building \(order.name) in slot \(slot)")
+        await attempt("build VM image \(order.name)", xcode: xcode, info: info, before: before) { [self] in
+            let image = try await withTimeLimit(Self.buildTimeout, clock: host.clock, error: Self.tookTooLong(Self.buildTimeout)) { [work, logger] in
+                try await work.build(order) { logger.info("\($0)") }
+            }
+            guard image.metadata.isMade(from: xcode) else {
+                throw VMError.failed("the image holds Xcode \(image.metadata.xcode ?? "?") (\(image.metadata.xcodeBuild ?? "?")), not \(xcode.build)")
+            }
+            logger.notice("built VM image \(image.metadata.name): jobs asking for Xcode \(xcode.version) run in it from now on")
+            // The held slot first, the others as they come free: a job there cold-boots until then.
+            let paused = state.withLock { state in
+                state.statesDue = now()
+                return state.paused == true
+            }
+            guard !paused else { return }
+            var info = info
+            info.state = VMImageBuildInfo.savingStates
+            info.error = nil
+            info.failures = 0
+            set(info)
+            await saveState(image, slot: slot)
+        }
+    }
+
+    /// True once the base is there.
+    private func importBase(
+        _ reference: OCIReference, as name: String, xcode: VMSetupXcode, info: VMImageBuildInfo, before: Record?
+    ) async -> Bool {
+        logger.notice("Xcode \(xcode.version) needs macOS \(xcode.minimumMacOS ?? "?"): importing \(reference) as \(name)")
+        return await attempt("import the base image \(name)", xcode: xcode, info: info, before: before) { [work, logger, host] in
+            try await withTimeLimit(Self.importTimeout, clock: host.clock, error: Self.tookTooLong(Self.importTimeout)) {
+                try await work.importBase(reference, name) { logger.info("\($0)") }
+            }
+        }
+    }
+
+    private static func tookTooLong(_ limit: Duration) -> VMError {
+        .failed("it took longer than \(limit.components.seconds / 60) minutes")
+    }
+
+    /// Does `body` as one attempt at the image: counted before it starts (should the worker die in it, the next one
+    /// waits like after any failure), forgotten when it succeeds or nobody is to blame, reported when it fails.
+    @discardableResult
+    private func attempt(
+        _ what: String, xcode: VMSetupXcode, info: VMImageBuildInfo, before: Record?, _ body: () async throws -> Void
+    ) async -> Bool {
         var info = info
         info.state = VMImageBuildInfo.building
         info.startedAt = now()
         set(info)
-        logger.notice("Xcode \(xcode.version) (\(xcode.build)) has no VM image: building \(order.name) in slot \(slot)")
-        // Counted before it starts: should the worker die in it, the next one waits like after any failure.
         let failures = (before?.failures ?? 0) + 1
         func failure(_ error: String) -> Record {
             Record(
@@ -274,63 +389,40 @@ public final class VMImageKeeper: Sendable {
         }
         save(failure("the worker ended while it built the image"))
         do {
-            let image = try await timed { [work, logger] in try await work.build(order) { logger.info("\($0)") } }
-            guard image.metadata.isMade(from: xcode) else {
-                throw VMError.failed("the image holds Xcode \(image.metadata.xcode ?? "?") (\(image.metadata.xcodeBuild ?? "?")), not \(xcode.build)")
-            }
+            try await body()
             forget()
-            logger.notice("built VM image \(image.metadata.name): jobs asking for Xcode \(xcode.version) run in it from now on")
-            info.state = VMImageBuildInfo.savingStates
-            info.error = nil
-            info.failures = 0
-            set(info)
-            // The held slot first, the others as they come free: a job there cold-boots until then.
-            state.withLock { $0.statesDue = now() }
-            await saveState(image, slot: slot)
             set(nil)
+            return true
         } catch {
             info.startedAt = nil
             info.state = VMImageBuildInfo.waiting
             if Task.isCancelled {
                 // The worker stops: not the image's fault, so the next worker starts at once.
                 restore(before)
-                logger.notice("stopped building \(order.name): the worker is stopping")
+                logger.notice("did not \(what): the worker is stopping")
             } else if case VMError.tooManyVMs = error {
                 restore(before)
                 state.withLock { $0.notBefore = now().addingTimeInterval(Self.collisionRetry) }
-                logger.notice("not building \(order.name) yet: \(error)")
+                logger.notice("could not \(what) yet: \(error)")
             } else if case VMImageBuildError.xcodeChanged = error {
                 restore(before)
                 state.withLock { $0.seen = nil }
-                logger.notice("not building \(order.name) yet: \(error)")
+                logger.notice("could not \(what) yet: \(error)")
             } else if case VMImageBuildError.beingBuilt = error {
                 restore(before)
                 logger.notice("\(error)")
             } else {
-                let reason = error is CancellationError ? "it took longer than \(Self.buildTimeout)" : "\(error)"
+                let reason = "\(error)"
                 let record = failure(reason)
                 save(record)
                 info.state = VMImageBuildInfo.failed
                 info.error = reason
                 info.failures = failures
                 info.nextAttemptAt = record.nextAttemptAt
-                logger.error("could not build VM image \(order.name) (attempt \(failures)): \(reason); trying again at \(record.nextAttemptAt.map { "\($0)" } ?? "?")")
+                logger.error("could not \(what) (attempt \(failures)): \(reason); trying again at \(record.nextAttemptAt.map { "\($0)" } ?? "?")")
             }
             set(info)
-        }
-    }
-
-    /// `body`, cancelled after `buildTimeout`: a guest that hangs must not keep its slot for ever.
-    private func timed(_ body: @escaping @Sendable () async throws -> VMImage) async throws -> VMImage {
-        try await withThrowingTaskGroup(of: VMImage?.self) { group in
-            group.addTask { try await body() }
-            group.addTask { [clock = host.clock] in
-                try await clock.sleep(for: Self.buildTimeout)
-                return nil
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next(), let image = first else { throw CancellationError() }
-            return image
+            return false
         }
     }
 
@@ -340,11 +432,13 @@ public final class VMImageKeeper: Sendable {
     /// update, a crash), each while holding the slot so no job uses it meanwhile. One a job holds is left for the next
     /// look; a failure for half an hour, and jobs there cold-boot.
     private func saveStates() async {
-        guard let due = state.withLock({ $0.statesDue }), due <= now(), work.problem() == nil else { return }
+        let (statesDue, paused) = state.withLock { ($0.statesDue, $0.paused) }
+        guard paused == false, let due = statesDue, due <= now(), work.problem() == nil else { return }
         var retry: Date?
         for image in host.images().filter(\.metadata.isJobImage) {
             for slot in 0..<pool.count where Self.needsState(image, slot: slot, host: host) {
-                guard !Task.isCancelled else { return }
+                // Still due when the worker stops or builds are paused meanwhile.
+                guard !Task.isCancelled, state.withLock({ $0.paused }) == false else { return }
                 guard beginWork() else { return }
                 defer { endWork() }
                 guard pool.acquireForMaintenance(slot) else {
@@ -367,7 +461,9 @@ public final class VMImageKeeper: Sendable {
     private func saveState(_ image: VMImage, slot: Int) async -> Bool {
         logger.info("saving \(image.metadata.name) slot \(slot)'s state")
         do {
-            try await work.saveState(image, slot) { [logger] in logger.info("\($0)") }
+            try await withTimeLimit(Self.stateTimeout, clock: host.clock, error: Self.tookTooLong(Self.stateTimeout)) { [work, logger] in
+                try await work.saveState(image, slot) { logger.info("\($0)") }
+            }
             return true
         } catch {
             if !Task.isCancelled { logger.error("could not save \(image.metadata.name) slot \(slot)'s state: \(error); its jobs cold-boot") }

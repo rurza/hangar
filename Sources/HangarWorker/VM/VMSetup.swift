@@ -62,8 +62,11 @@ public struct VMSetupXcode: Sendable, Equatable {
     public var path: String
     public var version: String
     public var build: String
+    /// The oldest macOS it runs on ("26.6"), which the base image must have; nil when unknown.
+    public var minimumMacOS: String?
 
-    public init(path: String, version: String, build: String) {
+    public init(path: String, version: String, build: String, minimumMacOS: String? = nil) {
+        self.minimumMacOS = minimumMacOS
         self.path = path
         self.version = version
         self.build = build
@@ -76,7 +79,7 @@ public struct VMSetupXcode: Sendable, Equatable {
         let found = names.filter { $0.hasPrefix("Xcode") && $0.hasSuffix(".app") }.compactMap { name -> VMSetupXcode? in
             let path = directory + "/" + name
             guard let (version, build) = try? VMImageBuilder.xcodeVersion(at: path) else { return nil }
-            return VMSetupXcode(path: path, version: version, build: build)
+            return VMSetupXcode(path: path, version: version, build: build, minimumMacOS: VMImageBuilder.minimumMacOS(at: path))
         }
         if let standard = found.first(where: { $0.path == directory + "/Xcode.app" }) { return standard }
         return found.max { $0.version.compare($1.version, options: .numeric) == .orderedAscending }
@@ -134,11 +137,19 @@ public struct VMSetupFacts: Sendable {
         return images.first { $0.isMade(from: xcode) }
     }
 
-    /// The newest base (vanilla) image, to build from.
-    public var newestBaseImage: VMImageMetadata? { Self.newestBaseImage(in: images) }
+    /// The base (vanilla) image to build this Mac's Xcode into; nil when there is none, or a newer one is needed and
+    /// this Hangar can import it.
+    public var newestBaseImage: VMImageMetadata? {
+        if let base = Self.newestBaseImage(in: images, needing: xcode?.minimumMacOS) { return base }
+        guard let needs = xcode?.minimumMacOS, !XcodeVersion.isOlder(VMSetup.defaultGuestMacOS, than: needs) else {
+            return Self.newestBaseImage(in: images)
+        }
+        return nil
+    }
 
-    public static func newestBaseImage(in images: [VMImageMetadata]) -> VMImageMetadata? {
-        images.filter { !$0.isJobImage }.max { $0.createdAt < $1.createdAt }
+    /// The newest base image, of those whose macOS is at least `minimum`.
+    public static func newestBaseImage(in images: [VMImageMetadata], needing minimum: String? = nil) -> VMImageMetadata? {
+        images.filter { !$0.isJobImage && $0.runsSoftware(needing: minimum) }.max { $0.createdAt < $1.createdAt }
     }
 }
 
@@ -180,10 +191,10 @@ public enum VMSetup {
     public static let jobImageGB = 6
 
     /// The free space VM builds need on the storage volume beyond what is there: the images still to make, a saved
-    /// state per slot (up to its memory), one job's growth and the floor.
+    /// state per slot (up to its memory), a job's growth in every slot and the floor.
     public static func requiredFreeGB(settings: VMSettings, needsBaseImage: Bool, needsJobImage: Bool) -> Int {
         (needsBaseImage ? baseImageGB : 0) + (needsJobImage ? jobImageGB : 0) + settings.slots * settings.memoryGB
-            + settings.jobReserveGB + settings.floorGB
+            + settings.slots * settings.jobReserveGB + settings.floorGB
     }
 
     /// The guest's macOS ("26.6.2") of the default import; the host must be at least as new to run it.

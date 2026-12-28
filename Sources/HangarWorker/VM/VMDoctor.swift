@@ -40,7 +40,9 @@ public struct VMDoctor: Sendable {
             slots: slots, configuredSlots: host.settings.slots, freeSlots: max(0, slots - runningJobs - held),
             storageFreeGB: (VMVolume.freeGB(at: host.storage.root) * 10).rounded() / 10, networkFilter: filterProblem == nil,
             problem: problem, images: images.sorted { $0.metadata.createdAt > $1.metadata.createdAt }.map(\.metadata.info), ownIdentity: identity.exists, checks: checks,
-            setupCommand: commands.vmSetup, heldSlots: held, imageBuild: imageBuild())
+            setupCommand: commands.vmSetup, heldSlots: held, imageBuild: imageBuild(),
+            jobMinimumFreeGB: Double(host.settings.floorGB + host.settings.jobReserveGB),
+            jobReserveGB: Double(host.settings.jobReserveGB))
     }
 
     /// What keeps VM jobs from running right now, or nil; checked before each job.
@@ -103,7 +105,7 @@ public struct VMDoctor: Sendable {
             let failed = making.state == VMImageBuildInfo.failed
             checks.append(VMCheck(
                 id: "imageBuild", title: "Image for Xcode \(making.xcode)", ok: !failed, required: false,
-                detail: Self.describe(making), command: failed ? commands.vmSetup : nil))
+                detail: Self.describe(making), command: failed && making.setupHelps != false ? commands.vmSetup : nil))
         }
         if !images.isEmpty {
             let unsaved = images.flatMap { image in
