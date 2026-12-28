@@ -212,7 +212,7 @@ private final class FakeUpdater: WorkerUpdating {
     fileprivate static func loop(
         connection: some ServerConnection, runner: some JobRunning, clock: ManualClock, dataDirectory: String,
         maxConcurrentJobs: Int = 1, temporaryRoot: String? = nil, updater: FakeUpdater = FakeUpdater(),
-        workDirectory: String? = nil, imageKeeper: VMImageKeeper? = nil
+        workDirectory: String? = nil, imageKeeper: VMImageKeeper? = nil, readiness: XcodeReadiness? = nil
     ) -> WorkerLoop {
         let processes = DoctorTests.scriptedRunner()
         return WorkerLoop(
@@ -220,7 +220,7 @@ private final class FakeUpdater: WorkerUpdating {
                 serverURL: URL(string: "http://hangar.test")!, token: "t", maxConcurrentJobs: maxConcurrentJobs,
                 dataDirectory: dataDirectory, workDirectory: workDirectory),
             connection: connection,
-            doctor: DoctorTests.doctor(processes),
+            doctor: DoctorTests.doctor(processes, readiness: readiness),
             jobRunner: runner, clock: clock,
             // Never the real per-user hangar-jobs: a live worker on this Mac keeps its jobs' TMPDIRs there.
             temporaryRoot: temporaryRoot ?? dataDirectory + "-tmp", updater: updater, imageKeeper: imageKeeper)
@@ -477,6 +477,108 @@ private final class FakeUpdater: WorkerUpdating {
         await loop.stop(reason: "stopped")
         await task.value
         #expect(ended.withLock { $0 } && pool.freeCount == 1)
+    }
+
+    /// An Xcode whose first launch is due, and goes on until `launching` is false.
+    private static func macNeedingFirstLaunch() async throws -> (XcodeReadinessTests.FakeXcode, XcodeReadiness) {
+        let mac = XcodeReadinessTests.FakeXcode()
+        let xcode = try mac.install("27.4")
+        let readiness = mac.readiness()
+        mac.change {
+            $0.launched = false
+            $0.launching = true
+        }
+        _ = await XcodeReadinessTests.look(readiness, xcode)
+        mac.pass(121)
+        return (mac, readiness)
+    }
+
+    /// With one slot and jobs queued, the only idle moment is between two of them.
+    @Test func aFirstLaunchStartsBetweenTwoJobs() async throws {
+        let (mac, readiness) = try await Self.macNeedingFirstLaunch()
+        let first = Self.assignment(), second = Self.assignment()
+        let connection = ScriptedConnection(answers: [.job(first), .job(second)])
+        let runner = BlockingJobRunner(), clock = ManualClock()
+        let directory = Self.dataDirectory()
+        defer {
+            for path in [directory, mac.root] { try? FileManager.default.removeItem(atPath: path) }
+        }
+        // Until the first job runs.
+        readiness.heard(paused: true)
+        #expect(readiness.beginUpdate())
+        let loop = Self.loop(connection: connection, runner: runner, clock: clock, dataDirectory: directory, readiness: readiness)
+        let task = Task { await loop.run() }
+        await Self.eventually { runner.started == [first.job.id] && clock.sleeperCount == 1 }
+        readiness.endUpdate()
+        clock.advance(by: .seconds(30))
+        await Self.eventually { connection.heartbeats.count >= 2 && clock.sleeperCount == 1 }
+        #expect(!readiness.isBusy)
+        runner.release(first.job.id)
+        await Self.eventually { runner.started.count == 2 }
+        #expect(readiness.isBusy)
+        mac.change { $0.launching = false }
+        await readiness.settle()
+        #expect(mac.firstLaunches.count == 1)
+        runner.release(second.job.id)
+        task.cancel()
+        await task.value
+    }
+
+    /// With two slots there may never be one: once it waited long enough, no job is taken until the running one ends.
+    @Test func aFirstLaunchThatWaitedLongGetsAnIdleMac() async throws {
+        let (mac, readiness) = try await Self.macNeedingFirstLaunch()
+        let first = Self.assignment(), second = Self.assignment(), third = Self.assignment()
+        let connection = ScriptedConnection(answers: [.job(first), .job(second), .job(third)])
+        let runner = BlockingJobRunner(), clock = ManualClock()
+        let directory = Self.dataDirectory()
+        defer {
+            for path in [directory, mac.root] { try? FileManager.default.removeItem(atPath: path) }
+        }
+        #expect(readiness.beginUpdate())
+        let loop = Self.loop(
+            connection: connection, runner: runner, clock: clock, dataDirectory: directory, maxConcurrentJobs: 2, readiness: readiness)
+        let task = Task { await loop.run() }
+        await Self.eventually { runner.started.count == 2 && clock.sleeperCount == 1 }
+        readiness.endUpdate()
+        mac.pass(1800)
+        runner.release(first.job.id)
+        await Self.settle()
+        #expect(runner.started.count == 2 && !readiness.isBusy)
+        runner.release(second.job.id)
+        await Self.eventually { runner.started.count == 3 }
+        #expect(readiness.isBusy)
+        mac.change { $0.launching = false }
+        runner.release(third.job.id)
+        task.cancel()
+        await task.value
+    }
+
+    /// A re-exec would cut the first launch off half way.
+    @Test func anUpdateWaitsForAFirstLaunch() async throws {
+        let (mac, readiness) = try await Self.macNeedingFirstLaunch()
+        let update = HeartbeatResponse(workerUpdate: WorkerUpdate(sha256: String(repeating: "e", count: 64)))
+        let connection = ScriptedConnection(heartbeatResponses: [HeartbeatResponse(), update, update])
+        let updater = FakeUpdater(), clock = ManualClock()
+        let directory = Self.dataDirectory()
+        defer {
+            for path in [directory, mac.root] { try? FileManager.default.removeItem(atPath: path) }
+        }
+        let loop = Self.loop(
+            connection: connection, runner: BlockingJobRunner(), clock: clock, dataDirectory: directory, updater: updater,
+            readiness: readiness)
+        let task = Task { await loop.run() }
+        // The first heartbeat's answer starts it; the second offers the update.
+        await Self.eventually { readiness.isBusy && clock.sleeperCount == 1 }
+        clock.advance(by: .seconds(30))
+        await Self.eventually { connection.heartbeats.count >= 2 && clock.sleeperCount == 1 }
+        await Self.settle()
+        #expect(updater.installed.isEmpty)
+        mac.change { $0.launching = false }
+        await readiness.settle()
+        clock.advance(by: .seconds(30))
+        await Self.eventually { updater.installed.count == 1 }
+        task.cancel()
+        await task.value
     }
 
     @Test func sweepsJobDirectoriesLeftByACrashBeforeTheFirstHeartbeat() async throws {

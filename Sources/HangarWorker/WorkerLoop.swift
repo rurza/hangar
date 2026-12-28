@@ -47,11 +47,12 @@ public struct LiveWorkerUpdater: WorkerUpdating {
 /// lists it, if the poll had already been handed it).
 ///
 /// A VM image build (`VMImageKeeper`) runs beside the jobs. A stop cancels it at once, and `run()` waits for its VM and
-/// its files to go.
+/// its files to go. The first launch of a new Xcode (`XcodeReadiness`) starts when no job runs, right after the last one
+/// ended or at a heartbeat.
 ///
-/// A worker update only re-executes while nothing runs, no image is being built and no poll is in flight: polling pauses while the update
-/// downloads, the poll in flight is cancelled and waited for, and a job it still brought back is run instead (the
-/// update is then dropped until the next heartbeat offers it again).
+/// A worker update only re-executes while nothing runs, no image is being built, no first launch runs and no poll is in
+/// flight: polling pauses while the update downloads, the poll in flight is cancelled and waited for, and a job it still
+/// brought back is run instead (the update is then dropped until the next heartbeat offers it again).
 ///
 /// The heartbeat reports this machine's health and running jobs every 30 s and raises the cancel flag of every job
 /// the server names. The pull loop long-polls for a job while fewer than `maxConcurrentJobs` run and hands each one to
@@ -131,6 +132,7 @@ public actor WorkerLoop {
             // An image build stops its VM and deletes what it assembled; the heartbeat goes on until then.
             imageKeeperTask?.cancel()
             await imageKeeperTask?.value
+            doctor.readiness?.stop()
             group.cancelAll()
         }
     }
@@ -146,6 +148,8 @@ public actor WorkerLoop {
         pollTask?.cancel()
         pauseTask?.cancel()
         imageKeeperTask?.cancel()
+        // Now, not once the jobs have ended: the last one's end would start a first launch.
+        doctor.readiness?.stop()
         resumeAll(&updateWaiters)
     }
 
@@ -265,6 +269,8 @@ public actor WorkerLoop {
                 backoff.reset()
                 jobs.cancel(response.cancelJobIDs)
                 imageKeeper?.heard(paused: response.paused ?? false)
+                doctor.readiness?.heard(paused: response.paused ?? false)
+                runFirstLaunchWhenIdle()
                 if let needed = response.xcodesNeeded { xcodesNeeded = needed }
                 if let update = response.workerUpdate { Task { await self.applyUpdate(update) } }
                 if let request = response.keychainExport { startKeychainExport(request) }
@@ -276,6 +282,10 @@ public actor WorkerLoop {
                 await sleep(delay)
             }
         }
+    }
+
+    private nonisolated func runFirstLaunchWhenIdle() {
+        if jobs.runningIDs.isEmpty { doctor.readiness?.runDueFirstLaunch() }
     }
 
     /// Sweeps at once, again as soon as a heartbeat has said which Xcodes jobs need, then every interval.
@@ -298,7 +308,8 @@ public actor WorkerLoop {
         await withTaskGroup(of: Void.self) { group in
             var running = 0
             while !Task.isCancelled, stopReason == nil {
-                if running >= max(configuration.maxConcurrentJobs, 1) {
+                // Or the running jobs are left to end, for an Xcode's first launch.
+                if running >= max(configuration.maxConcurrentJobs, 1) || (running > 0 && doctor.readiness?.isReserving == true) {
                     await group.next()
                     running -= 1
                     continue
@@ -324,10 +335,12 @@ public actor WorkerLoop {
                         running += 1
                         let id = assignment.job.id
                         jobs.begin(id)
-                        group.addTask { [jobs, jobRunner, logger] in
+                        group.addTask { [self, jobs, jobRunner, logger] in
                             let result = await jobRunner.run(
                                 assignment, cancelled: { jobs.isCancelled(id) }, stopReason: { jobs.stopReason })
                             jobs.end(id)
+                            // Before the next job is asked for: on a Mac with a queue there is no other idle moment.
+                            runFirstLaunchWhenIdle()
                             logger.info("job ended", metadata: ["job": "\(id)", "status": "\(result.status.rawValue)"])
                         }
                     }
@@ -375,7 +388,8 @@ public actor WorkerLoop {
     /// running, or that a poll brings back while the update is under way, keeps this binary: the restart would forget
     /// the job.
     private func applyUpdate(_ update: WorkerUpdate) async {
-        guard !updating, stopReason == nil, jobs.runningIDs.isEmpty, imageKeeper?.isBusy != true else { return }
+        guard !updating, stopReason == nil, jobs.runningIDs.isEmpty, imageKeeper?.isBusy != true, doctor.readiness?.isBusy != true
+        else { return }
         guard update.sha256 != WorkerSelfUpdate.executableSHA256 else { return }
         if let holdoff = updateHoldoff, holdoff.sha256 == update.sha256, ContinuousClock.now < holdoff.until { return }
         updating = true
@@ -396,6 +410,11 @@ public actor WorkerLoop {
                 return
             }
             defer { imageKeeper?.endUpdate() }
+            guard doctor.readiness?.beginUpdate() ?? true else {
+                logger.info("not updating hangar-worker: an Xcode's first launch is running")
+                return
+            }
+            defer { doctor.readiness?.endUpdate() }
             try updater.install(data, sha256: update.sha256)
         } catch {
             updateHoldoff = (update.sha256, ContinuousClock.now.advanced(by: .seconds(300)))

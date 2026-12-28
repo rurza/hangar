@@ -120,6 +120,7 @@ private struct PollingClock: Clock {
         vmDoctor.imageBuild = { keeper.info }
         vmDoctor.heldSlots = { pool.maintenanceCount }
         let readiness = XcodeReadiness(runner: mac, now: now)
+        readiness.heard(paused: false)
         let doctor = Doctor(
             runner: mac, locator: XcodeLocator(runner: mac, applicationsDirectory: applications), knownTools: [],
             dataDirectory: fixture.root, now: now, vm: vmDoctor, readiness: readiness)
@@ -152,6 +153,7 @@ private struct PollingClock: Clock {
                 time.withLock { $0 += 60 }
                 try machines.updateReport(id: machine.id, report: await doctor.report(runningJobIDs: []), seenAt: now())
                 keeper.heard(paused: false)
+                await readiness.settle()
                 try await scheduler.tick()
             }
         }
@@ -182,7 +184,8 @@ private struct PollingClock: Clock {
         #expect(try note(updated)?.contains("Xcode 27.4, which exports the archive, needs its license accepted") == true)
 
         mac.setLicensed(true)
-        try await pass(minutes: 1)
+        // One report has xcodebuild asked again, the next one knows.
+        try await pass(minutes: 2)
         #expect(try builtWith(updated, asking: "27.4") == "27.4")
 
         // The sweep takes the old image; a workflow that still names 27.3 goes on with 27.4.

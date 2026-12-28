@@ -28,11 +28,11 @@ import Testing
 
     static func doctor(
         _ runner: any ProcessRunner, tools: [String] = [], clock: any Clock<Duration> = ContinuousClock(),
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init, readiness: XcodeReadiness? = nil
     ) -> Doctor {
         Doctor(
             runner: runner, locator: XcodeLocator(runner: RecordingProcessRunner(), applicationsDirectory: "/nonexistent"),
-            knownTools: tools, dataDirectory: NSTemporaryDirectory(), clock: clock, now: now)
+            knownTools: tools, dataDirectory: NSTemporaryDirectory(), clock: clock, now: now, readiness: readiness)
     }
 
     static func isSimctl(_ command: ProcessCommand) -> Bool { command.arguments.starts(with: ["simctl"]) }

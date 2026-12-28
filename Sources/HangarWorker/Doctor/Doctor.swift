@@ -17,8 +17,8 @@ public struct Doctor: Sendable {
     private let userName: String
     /// Set when VM builds are on: the report's `vm` section.
     private let vm: VMDoctor?
-    /// Says which of this Mac's Xcodes can be used; nil: all count as usable.
-    private let readiness: XcodeReadiness?
+    /// Knows what is wrong with this Mac's Xcodes; nil: nothing is.
+    let readiness: XcodeReadiness?
     /// The disk sweep's last measurement of Hangar's own files.
     private let diskUsage: @Sendable () -> HangarDiskUsage?
     /// The last simulator runtimes listed and when the list was last attempted, shared by the copies of this Doctor.
@@ -82,7 +82,8 @@ public struct Doctor: Sendable {
 
     private func xcodes() async -> [InstalledXcode] {
         let installed = (try? await locator.installed()) ?? []
-        return await readiness?.checked(installed) ?? installed
+        // What is known already: the report never waits for xcodebuild.
+        return readiness?.checked(installed) ?? installed
     }
 
     private static let environment = [
