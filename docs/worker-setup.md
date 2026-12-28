@@ -25,7 +25,7 @@ To use an external SSD for the VMs, or two VMs at once, install with `HANGAR_VM_
 
 ## `vm setup`
 
-`sudo <path to hangar-worker> vm setup` does everything VM builds need, in one sudo session. It finds the worker through your own launch agent, the one the install command wrote. It checks the Mac first and stops, changing nothing, when something required is missing: Apple silicon, the virtualization entitlement, macOS against the image, Xcode, free space against the budget (the images still to make, a saved state per slot, one job's growth and the 20 GB floor). It reports the server and Tailscale too. Then:
+`sudo <path to hangar-worker> vm setup` does everything VM builds need, in one sudo session. It finds the worker through your own launch agent, the one the install command wrote. It checks the Mac first and stops, changing nothing, when something required is missing: Apple silicon, the virtualization entitlement, macOS against the image, Xcode, free space against the budget (the images still to make, a saved state and a job's growth per slot, and the 20 GB floor). It reports the server and Tailscale too. Then:
 
 1. keeps the Mac awake (`pmset -a sleep 0 disksleep 0`);
 2. accepts the Xcode license;
@@ -49,18 +49,31 @@ The image itself holds only what a job needs: macOS, the Xcode, a standard user 
 
 ## When Xcode is updated
 
-Nothing to do. The App Store replaces `/Applications/Xcode.app` in place, and builds go on meanwhile: each VM image has its own copy of Xcode. The worker looks every minute, and once the new Xcode is complete and has not changed for two minutes it builds an image from it by itself, without sudo and without a restart (10 to 20 minutes, longer with simulators), then saves the slots' states. The Mac's card says how far it is.
+For the VM images, nothing to do; the Mac's own Xcode may want its license accepted (see [below](#the-macs-own-xcode)). The App Store (or you, with a download from Apple) replaces `/Applications/Xcode.app`, and builds go on meanwhile: each VM image has its own copy of Xcode. The worker looks every minute, and once the new Xcode is complete and has not changed for two minutes it builds an image from it by itself, without sudo and without a restart (10 to 20 minutes, longer with simulators), then saves the slots' states. The Mac's card says how far it is.
 
 - **What the image holds.** The same as the newest image there: its simulator platforms, its disk size, and Homebrew and the Metal toolchain when that image was built with them. An image from before the worker did this does not say whether it has those two. If yours has, add `"homebrew": true` or `"metalToolchain": true` to its `images/<name>/image.json` in the VM storage, once; later images carry it on.
 - **Which Xcode.** `/Applications/Xcode.app`, or the newest `/Applications/Xcode*.app` when there is none by that name. For another one kept next to it, run `vm setup --xcode <path>`, which the card shows. A new build of the same version (a release candidate, then the final) gets an image of its own, `xcode-27.3-<build>`, and builds use the newer one.
-- **Room.** macOS runs two macOS VMs at once, so the image build takes a VM slot. With two slots, builds go on in the other one; with one, they wait until it is done. When every slot is busy, the image gets the next one that comes free. It starts only with room for the image, its slot states and the running builds above `floorGB`; the card says how much is missing. Your own VMs count towards the two: the worker then tries again every five minutes.
+- **A downloaded Xcode.** One downloaded with a browser is quarantined, and macOS asks a person before it first runs, which would hang a VM for ever. So before it copies any Xcode, the worker has `codesign` check that the whole bundle is unchanged and signed by Apple as Xcode, and only then removes the quarantine flag from the copy, in the VM, before anything there can run it. The Mac's own Xcode keeps its flag. An Xcode that fails the check gets no image, and the card says so.
+- **A newer macOS.** An Xcode that does not run on the macOS of the base image gets a newer base first, by itself, when this version of Hangar names one: it is the only image the worker downloads unasked, checked against the digest in Hangar's code. Otherwise nothing is copied or tried again and again: the card says which macOS is missing, and the worker goes on by itself once a suitable base is there. Meanwhile builds use the images that exist, or another Mac.
+- **Room.** macOS runs two macOS VMs at once, so the image build takes a VM slot. With two slots, builds go on in the other one; with one, they wait until it is done. When every slot is busy, the image gets the next one that comes free. It starts only with room for the image, its slot states and `jobReserveGB` for a build in every slot, above `floorGB`; the card says how much is missing. Your own VMs count towards the two: the worker then tries again every five minutes.
+- **When it hangs.** Every step in the VM has a time limit, several times what it normally takes (30 minutes for Xcode's first launch). Past it the build counts as failed, its VM and files go, and the reason names the step.
 - **When it fails**, the card shows the reason and when the worker tries again: after 5, 15, 45, then every 120 minutes. `vm status` and the worker's log have it too.
-- **A paused Mac** starts no image build, because you want it quiet; it starts when you resume builds. One already running finishes, as a build does.
+- **A paused Mac** starts no image build and boots no VM to save a slot's state, because you want it quiet; it starts when you resume builds. One already running finishes, as a build does.
 - **By hand**, when it keeps failing: pause builds, then run `sudo ~/.local/bin/hangar-worker vm setup` in Terminal (the card shows the exact command). It builds the image and restarts the worker.
 
 **Workflows that name the old version.** The old image goes once the new one exists and no queued or running job needs it. A workflow that asks for `xcode: "27.2"` keeps getting 27.2 while any Mac that can take the job has it. When none has, it is built with the nearest newer Xcode, and says so in the job's log, on the build page and in the Deploy sheet ("workflow asks for Xcode 27.2; built with 27.3"). It never gets an older one. A build that asks for 27.3 while its image is being made waits in the queue ("building its VM image with Xcode 27.3") and starts by itself. The rule in full: [`xcode` in .hangar.yml](hangar-yml.md#xcode-versions).
 
-**What still needs you.** When the new Xcode does not run on the macOS inside the images, the image build fails and the card says so: that takes a newer Hangar, or a newer base image (`vm image import`). When Apple changes the Xcode license, `sudo xcodebuild -license accept` on the Mac lets it export archives again.
+### The Mac's own Xcode
+
+A Mac that builds locally builds with it, and a VM Mac exports its archives with it. After an update it may want its license accepted or its first launch run, and until then `xcodebuild` refuses everything. The worker checks both on every new Xcode and runs the first launch itself, without sudo. What is left is on the Mac's card with the exact command:
+
+- **The license** is yours to accept: `sudo /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -license accept`. Hangar never does it on its own.
+- **The first launch**, when it needs an administrator after all: the same with `-runFirstLaunch`.
+- **macOS asks whether to open it** (a downloaded Xcode that was never opened): open Xcode once on that Mac.
+
+Until then the Mac gets no local build and no archive that would use that Xcode. They go to another Mac, or wait with the reason in the queue note, and start by themselves within a minute of the fix. Tests on a VM Mac go on.
+
+**What still needs you:** the three above; a newer Hangar (or `vm image import` by hand) when the new Xcode wants a newer macOS than the base image Hangar names; a macOS update on the Mac when even that image is newer than the Mac; and room, when the card says how much is missing.
 
 ## How VM builds work
 
@@ -69,6 +82,8 @@ With VM builds on, a Mac runs **every** job in a fresh macOS VM and none on the 
 A Mac with VM builds on but not ready (no network filter, no image, a worker without the virtualization entitlement) takes **no** jobs, rather than building on the host; its card on the Machines page says what is missing. A Mac without VM builds builds locally.
 
 What it needs: Apple silicon, an up-to-date worker (the install scripts sign it with the `com.apple.security.virtualization` entitlement), and room on one APFS volume: about 26 GB for the vanilla macOS image, 6 GB more for an image with Xcode (plus 8 to 17 GB per simulator runtime, and 3 GB for the Metal toolchain if asked for), a few GB per slot's saved state, and up to `jobReserveGB` (15) per running job, above a floor of `floorGB` (20) that the worker never goes below. A Mac whose internal disk cannot hold that uses an external APFS SSD.
+
+A VM Mac gets a build only with `floorGB` and `jobReserveGB` free, and another `jobReserveGB` for every build it is running; the build waits otherwise ("only 30 GB free (needs 35 GB)").
 
 **What a job sees in its VM.** The same steps and `CI_*` variables as on the host, with the workspace in `/Volumes/workspace/hangar`, `HOMEBREW_NO_AUTO_UPDATE=1` set, and Xcode at `/Applications/Xcode.app`. The job log's first line says how the VM came up ("VM: restored slot 0's saved state in 4.5 s"). `tools:` in `.hangar.yml` is not checked on a VM Mac: a `ci_post_clone.sh` installs what it needs, as on Xcode Cloud. The workflow's `xcode:` is matched against the images (see [When Xcode is updated](#when-xcode-is-updated)).
 
@@ -84,7 +99,7 @@ What it needs: Apple silicon, an up-to-date worker (the install scripts sign it 
 
 ## Pause builds on a Mac
 
-To keep a Mac free for your own work (the Mac that runs the server, say), turn builds off there: **Pause builds** on its card on the Machines page, or `hangar machines pause <name>`. The scheduler then gives it no new jobs; a build it is running finishes. Nothing is uninstalled and no administrator is needed: the worker keeps reporting, so the Mac stays online on the Machines page, and it still updates itself. A VM Mac starts no image build for a new Xcode while paused. Builds that only that Mac could run wait in the queue ("builds paused"), and the Deploy sheet says so before you deploy. **Resume builds** (or `hangar machines resume <name>`) turns it back on, and waiting builds start at once. A new Mac meant for VM builds is enrolled paused until they are ready (see [Add a new Mac](#add-a-new-mac)).
+To keep a Mac free for your own work (the Mac that runs the server, say), turn builds off there: **Pause builds** on its card on the Machines page, or `hangar machines pause <name>`. The scheduler then gives it no new jobs; a build it is running finishes. Nothing is uninstalled and no administrator is needed: the worker keeps reporting, so the Mac stays online on the Machines page, and it still updates itself. A VM Mac boots no VM of its own while paused: no image build for a new Xcode, no slot state saved. Builds that only that Mac could run wait in the queue ("builds paused"), and the Deploy sheet says so before you deploy. **Resume builds** (or `hangar machines resume <name>`) turns it back on, and waiting builds start at once. A new Mac meant for VM builds is enrolled paused until they are ready (see [Add a new Mac](#add-a-new-mac)).
 
 ## Disk space
 

@@ -47,7 +47,7 @@ workflows:
 The App Store replaces Xcode in place, so a version can be gone from every Mac one morning. A workflow is not stranded by that:
 
 - While a Mac that can take the job has a matching Xcode, only such Macs do. A busy one is waited for, and so is one that went silent less than 10 minutes ago (it restarts, or updates its worker). One that is offline for longer, paused, or out of disk space with nothing running does not hold the job up.
-- When none has it but a Mac is building a VM image with a matching Xcode, the job waits for that.
+- When none has it but a Mac is building a VM image with a matching Xcode, or installing or preparing one it builds with, the job waits for that. An Xcode that needs its owner (its license is not accepted) counts as not there.
 - Otherwise the job gets the **nearest newer** version: 27.3 before 27.10, and 28.0 only when no Mac has a newer 27.x. The next major counts because every Mac gets there in the end, and a build that says so is better than one that never starts.
 - **Never an older one.** With only older versions around, the job waits and its queue note says what is missing.
 

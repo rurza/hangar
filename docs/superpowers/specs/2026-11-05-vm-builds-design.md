@@ -915,8 +915,24 @@ Two rules now keep an update from stopping builds:
   scheduler, the deploy check, the image a VM job gets, a local build, the export and the sweep use the same function,
   and the server names the resolved version in the assignment, so an older worker builds too.
 
-Not covered: an Xcode that needs a newer macOS than the base image has (the build fails and says so; it takes a new
-base image), and a changed Xcode license on the host, which only an administrator can accept (exports).
+What a first live update and a review added the same day:
+
+- **Quarantine.** An Xcode downloaded with Safari carries `com.apple.quarantine`, `tar` brings it into the guest, and
+  the first `xcodebuild` there waits in `_dyld_start` for Gatekeeper's question; removing the flag later does not wake
+  it. The worker verifies the bundle on the host against a requirement (Apple's own signature or the App Store's, with
+  Xcode's identifier), unpacks it into a staging directory in the guest, removes the flag as root, checks that none is
+  left, and only then moves it to `/Applications/Xcode.app`. Nothing can run it before that.
+- **Limits.** Every step in the guest has one, so a hang becomes a failed attempt with a reason. Starting and stopping a
+  VM in Virtualization.framework cannot be cancelled and is not covered.
+- **Newer macOS.** The Xcode's `LSMinimumSystemVersion` is compared with the base before anything is copied. Only the
+  base pinned by digest in the code is imported unasked. Without a suitable one the reason is reported and nothing is
+  tried or counted.
+- **The host's Xcode.** The worker reports what keeps each from being used, runs the first launch without sudo, and
+  leaves the license to the owner. The scheduler gives such a Mac no local build and no archive.
+
+Not covered: accepting the license (or a first launch that needs root) without the owner. That takes a root helper, a
+LaunchDaemon that `vm setup` would install and that runs nothing but these two commands for an Xcode it has verified
+itself. It is the owner's decision, because it accepts Apple's terms in their name.
 
 ### Found while building it
 
