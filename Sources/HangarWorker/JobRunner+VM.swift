@@ -262,7 +262,13 @@ extension JobRunner {
         _ assignment: JobAssignment, layout: WorkspaceLayout, log: @escaping @Sendable (String) -> Void
     ) async throws -> Prepared {
         let requested = assignment.workflow.xcode
-        let installed = try await locator.installed()
+        var installed = try await locator.installed()
+        // None at all: the App Store is swapping the Mac's only Xcode this moment. The archive is worth the wait.
+        for attempt in 0..<20 where installed.isEmpty {
+            if attempt == 0 { log("waiting for Xcode on \(machineName): it is not there right now, perhaps being updated") }
+            try await clock.sleep(for: .seconds(30))
+            installed = try await locator.installed()
+        }
         guard let xcode = XcodeVersion.pick(installed, requested: requested) else {
             throw PreparationError.xcodeNotInstalled(requested)
         }

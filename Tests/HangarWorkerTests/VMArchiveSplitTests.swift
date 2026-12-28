@@ -81,18 +81,23 @@ final class FetchingRunner: ProcessRunner {
         let applications = NSTemporaryDirectory() + "hangar-vm-apps-" + UUID().uuidString
 
         init(
-            hostXcode: String = "27.2",
+            hostXcode: String? = "27.2",
             script: @escaping @Sendable (FakeGuestSession, String) -> Void = VMArchiveSplitTests.handingOff
         ) throws {
             fixture = try VMFixture()
             try fixture.saveSlot(0)
             launcher = FakeSessionLauncher(script: script)
-            try XcodeLocatorTests.makeXcode(
-                in: URL(fileURLWithPath: applications), name: "Xcode.app", version: hostXcode, build: "27C100")
+            if let hostXcode { try install(hostXcode) }
         }
 
-        func jobRunner() -> VMJobRunner {
+        func install(_ version: String) throws {
+            try XcodeLocatorTests.makeXcode(
+                in: URL(fileURLWithPath: applications), name: "Xcode.app", version: version, build: "27C100")
+        }
+
+        func jobRunner(clock: any Clock<Duration> = ContinuousClock()) -> VMJobRunner {
             var launcherConfig = VMLauncher(host: fixture.host(engine, runner: runner))
+            launcherConfig.host.clock = clock
             launcherConfig.pollInterval = .milliseconds(10)
             var jobRunner = VMJobRunner(
                 launcher: launcherConfig, connection: connection, serverURL: URL(string: "http://mini:8787")!,
@@ -170,6 +175,26 @@ final class FetchingRunner: ProcessRunner {
         #expect(result.status == .succeeded, "\(result)")
         let export = try #require(setup.runner.commands.first { $0.arguments.contains("-exportArchive") })
         #expect(export.environment["DEVELOPER_DIR"] == setup.applications + "/Xcode.app/Contents/Developer")
+    }
+
+    /// The App Store swaps the only Xcode just as the archive is ready: it comes back while the export waits.
+    @Test func anExportWaitsForAnXcodeBeingReplaced() async throws {
+        let setup = try Setup(hostXcode: nil)
+        defer { setup.cleanUp() }
+        let clock = InstallingClock { try? setup.install("27.3") }
+        let result = await setup.jobRunner(clock: clock).run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.status == .succeeded, "\(result)")
+    }
+
+    /// Runs `onLongSleep` instead of sleeping for half a minute.
+    private struct InstallingClock: Clock {
+        var onLongSleep: @Sendable () -> Void
+        var now: ContinuousClock.Instant { ContinuousClock.now }
+        var minimumResolution: Duration { .zero }
+        func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
+            if ContinuousClock.now.duration(to: deadline) > .seconds(20) { return onLongSleep() }
+            try await ContinuousClock().sleep(until: deadline)
+        }
     }
 
     @Test func anOlderXcodeOnTheHostDoesNotExport() async throws {
