@@ -58,6 +58,61 @@ public struct VMCheck: Codable, Equatable, Sendable {
     }
 }
 
+/// The job image a VM Mac's worker makes by itself for a new Xcode on the Mac, or could not make
+/// (`VMReport.imageBuild`). Its strings are open, so an older server or page passes a newer worker's through.
+public struct VMImageBuildInfo: Codable, Equatable, Sendable {
+    /// Waiting for a free VM slot; a job for this Xcode waits too.
+    public static let waiting = "waiting"
+    public static let building = "building"
+    /// The image is there, and the slots' states are being saved.
+    public static let savingStates = "savingStates"
+    /// The last attempt failed, or something keeps the build from starting; `error` says what.
+    public static let failed = "failed"
+
+    public var state: String
+    /// The Xcode the image is for: "27.3".
+    public var xcode: String
+    public var xcodeBuild: String?
+    /// Why the last attempt failed, in plain English.
+    public var error: String?
+    /// Attempts that failed in a row.
+    public var failures: Int
+    public var startedAt: Date?
+    /// When the worker tries again; nil when something else has to change first (free space).
+    public var nextAttemptAt: Date?
+
+    public init(
+        state: String, xcode: String, xcodeBuild: String? = nil, error: String? = nil, failures: Int = 0,
+        startedAt: Date? = nil, nextAttemptAt: Date? = nil
+    ) {
+        self.state = state
+        self.xcode = xcode
+        self.xcodeBuild = xcodeBuild
+        self.error = error
+        self.failures = failures
+        self.startedAt = startedAt
+        self.nextAttemptAt = nextAttemptAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, xcode, xcodeBuild, error, failures, startedAt, nextAttemptAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        state = try container.decode(String.self, forKey: .state)
+        xcode = try container.decodeIfPresent(String.self, forKey: .xcode) ?? ""
+        xcodeBuild = try container.decodeIfPresent(String.self, forKey: .xcodeBuild)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        failures = try container.decodeIfPresent(Int.self, forKey: .failures) ?? 0
+        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+        nextAttemptAt = try container.decodeIfPresent(Date.self, forKey: .nextAttemptAt)
+    }
+
+    /// The image is on its way: a job for its Xcode waits for it rather than fails or builds with another.
+    public var isComing: Bool { state == Self.waiting || state == Self.building }
+}
+
 /// The VM side of a machine (`MachineReport.vm`). Present only when the worker is configured for VM builds; such a
 /// machine runs every job in a VM and none on the host. With `slots` at 0 it takes no jobs, and `problem` says why.
 public struct VMReport: Codable, Equatable, Sendable {
@@ -83,12 +138,19 @@ public struct VMReport: Codable, Equatable, Sendable {
     /// `sudo <worker> vm setup` as typed on this Mac: it also builds a job image for a new Xcode, so the Machines
     /// page shows it when the host's Xcode has no image yet.
     public var setupCommand: String?
+    /// Slots the worker itself holds or waits for, to build an image or save slot states: no job gets them.
+    public var heldSlots: Int
+    /// The image being made for a new Xcode, or why it was not; nil when every Xcode the worker looks after has one,
+    /// and from an older worker, which makes none.
+    public var imageBuild: VMImageBuildInfo?
 
     public init(
         slots: Int, configuredSlots: Int, freeSlots: Int, storageFreeGB: Double, networkFilter: Bool,
         problem: String? = nil, images: [VMImageInfo] = [], ownIdentity: Bool = false, checks: [VMCheck] = [],
-        setupCommand: String? = nil
+        setupCommand: String? = nil, heldSlots: Int = 0, imageBuild: VMImageBuildInfo? = nil
     ) {
+        self.heldSlots = heldSlots
+        self.imageBuild = imageBuild
         self.ownIdentity = ownIdentity
         self.checks = checks
         self.setupCommand = setupCommand
@@ -103,7 +165,7 @@ public struct VMReport: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case slots, configuredSlots, freeSlots, storageFreeGB, networkFilter, problem, images, ownIdentity, checks
-        case setupCommand
+        case setupCommand, heldSlots, imageBuild
     }
 
     public init(from decoder: any Decoder) throws {
@@ -118,6 +180,8 @@ public struct VMReport: Codable, Equatable, Sendable {
         ownIdentity = try container.decodeIfPresent(Bool.self, forKey: .ownIdentity) ?? false
         checks = try container.decodeIfPresent([VMCheck].self, forKey: .checks) ?? []
         setupCommand = try container.decodeIfPresent(String.self, forKey: .setupCommand)
+        heldSlots = try container.decodeIfPresent(Int.self, forKey: .heldSlots) ?? 0
+        imageBuild = try container.decodeIfPresent(VMImageBuildInfo.self, forKey: .imageBuild)
     }
 
     /// The Xcode versions a job can get on this machine: those of its images.

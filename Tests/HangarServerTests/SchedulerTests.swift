@@ -22,13 +22,14 @@ import Testing
         xcodeVersions: [String] = ["27.2.1"], tools: Set<String> = ["git"], freeDiskGB: Double = 100,
         performanceCores: Int = 8, onACPower: Bool = false, canSign: Bool = true, simulatorRuntimes: [String] = [],
         capabilities: Set<String> = [WorkerCapability.testActions], paused: Bool = false,
-        vm: Bool = false, vmNotReady: String? = nil
+        vm: Bool = false, vmNotReady: String? = nil, recentlySeen: Bool = false, imageBuild: VMImageBuildInfo? = nil
     ) -> MachineSnapshot {
         MachineSnapshot(
             id: UUID(), name: name, isOnline: isOnline, freeSlots: freeSlots, runningJobs: runningJobs,
             xcodeVersions: xcodeVersions, tools: tools, freeDiskGB: freeDiskGB, performanceCores: performanceCores,
             onACPower: onACPower, canSign: canSign, simulatorRuntimes: simulatorRuntimes,
-            capabilities: capabilities, paused: paused, vm: vm, vmNotReady: vmNotReady)
+            capabilities: capabilities, paused: paused, vm: vm, vmNotReady: vmNotReady,
+            recentlySeen: recentlySeen, imageBuild: imageBuild)
     }
 
     /// A machine whose worker reports VM builds, as `SchedulerLoop.snapshot` sees it.
@@ -158,9 +159,9 @@ import Testing
         #expect(Scheduler.ineligibility(of: job(xcode: "27.2"), on: mini, minFreeDiskGB: 20).isEmpty)
         #expect(Scheduler.ineligibility(of: job(xcode: "27"), on: mini, minFreeDiskGB: 20).isEmpty)
         // The host's Xcode 26.1 does not count.
-        #expect(Scheduler.ineligibility(of: job(xcode: "26.1"), on: mini, minFreeDiskGB: 20) == [.noVMImage("26.1")])
-        #expect(Ineligibility.noVMImage("26.1").description == "no VM image with Xcode 26.1")
-        #expect(!HangarServerApp.passingReasons(.noVMImage("26.1")))
+        #expect(Scheduler.ineligibility(of: job(xcode: "27.3"), on: mini, minFreeDiskGB: 20) == [.noVMImage("27.3")])
+        #expect(Ineligibility.noVMImage("27.3").description == "no VM image with Xcode 27.3")
+        #expect(!HangarServerApp.passingReasons(.noVMImage("27.3")))
     }
 
     @Test func aVMMacNeedsNoToolsButItsImagesSimulators() {
@@ -296,12 +297,105 @@ import Testing
     }
 
     @Test func xcodeMissingIsReported() throws {
-        let queued = job(xcode: "27.1")
+        let queued = job(xcode: "27.3")
         let plan = Scheduler.plan(jobs: [queued], machines: [machine("MacBook Pro")], minFreeDiskGB: 20)
         #expect(plan.assignments.isEmpty)
         let reasons = try #require(plan.waiting[queued.id])
-        #expect(reasons == ["MacBook Pro": [.xcodeMissing("27.1")]])
-        #expect(Scheduler.queueNote(reasons).contains("MacBook Pro: Xcode 27.1 not installed"))
+        #expect(reasons == ["MacBook Pro": [.xcodeMissing("27.3")]])
+        #expect(Scheduler.queueNote(reasons).contains("MacBook Pro: Xcode 27.3 not installed"))
+    }
+
+    /// Which Mac a job for 27.2 gets, or why each waits: an update must not strand a workflow, nor move a build to a
+    /// newer Xcode while a Mac that has the one it asks for can take it.
+    @Test(arguments: [
+        // Nobody has it any more: the nearest newer one, not the newest, even on a better Mac.
+        ([("a", ["28.0"], .up), ("b", ["27.3", "28.0"], .up), ("c", ["27.1"], .up)], "b"),
+        // A Mac that has it is busy, or silent only for a moment (it updates its worker): the job waits for it.
+        ([("a", ["27.3"], .up), ("b", ["27.2"], .busy)], nil),
+        ([("a", ["27.3"], .up), ("b", ["27.2"], .justGone)], nil),
+        // One that is off, paused or full does not hold the job up.
+        ([("a", ["27.3"], .up), ("b", ["27.2"], .offline)], "a"),
+        ([("a", ["27.3"], .up), ("b", ["27.2"], .paused)], "a"),
+        ([("a", ["27.3"], .up), ("b", ["27.2"], .full)], "a"),
+        // The nearest newer is on a busy Mac: wait for that rather than jump to the next major.
+        ([("a", ["28.0"], .up), ("b", ["27.3"], .busy)], nil),
+        // Never an older one.
+        ([("a", ["27.1"], .up)], nil),
+    ] as [([(String, [String], MacState)], String?)])
+    func aJobGetsItsXcodeElseTheNearestNewer(macs: [(String, [String], MacState)], expected: String?) {
+        let machines = macs.map { name, xcodes, state in
+            machine(
+                name, isOnline: state != .offline && state != .justGone, freeSlots: state == .busy ? 0 : 1,
+                runningJobs: state == .busy ? 1 : 0, xcodeVersions: xcodes, freeDiskGB: state == .full ? 5 : 100,
+                paused: state == .paused, recentlySeen: state != .offline)
+        }
+        let plan = Scheduler.plan(jobs: [job(xcode: "27.2")], machines: machines, minFreeDiskGB: 20)
+        #expect(plan.assignments.first.flatMap { assigned in machines.first { $0.id == assigned.machineID }?.name } == expected)
+    }
+
+    enum MacState: Sendable { case up, busy, justGone, offline, paused, full }
+
+    @Test func aPinnedJobCountsOnlyItsMacsXcodes() {
+        let pinned = machine("Max", xcodeVersions: ["27.3"])
+        let plan = Scheduler.plan(
+            jobs: [job(xcode: "27.2", pinned: pinned.id)], machines: [machine("Mini", xcodeVersions: ["27.2"]), pinned],
+            minFreeDiskGB: 20)
+        #expect(plan.assignments.map(\.machineID) == [pinned.id])
+    }
+
+    /// The App Store updated Xcode on a VM Mac: its worker makes the image, and what waits for it says so.
+    @Test func aJobWaitsForTheImageBeingBuiltWithItsXcode() throws {
+        func max(_ state: String, images: [String] = ["27.2"], freeSlots: Int = 1, error: String? = nil) -> MachineSnapshot {
+            machine(
+                "Max", freeSlots: freeSlots, xcodeVersions: images, vm: true,
+                imageBuild: VMImageBuildInfo(state: state, xcode: "27.3", error: error))
+        }
+        func note(_ xcode: String, _ machines: [MachineSnapshot]) throws -> String? {
+            let queued = job(xcode: xcode)
+            return Scheduler.plan(jobs: [queued], machines: machines, minFreeDiskGB: 20).waiting[queued.id].map(Scheduler.queueNote)
+        }
+        #expect(try note("27.3", [max("building")]) == "Max: building its VM image with Xcode 27.3")
+        #expect(try note("27.3", [max("waiting")])
+            == "Max: about to build its VM image with Xcode 27.3 (waits for a free VM)")
+        // The build holds the only slot, so it is not merely busy, and says so once.
+        #expect(try note("27.3", [max("building", freeSlots: 0)]) == "Max: building its VM image with Xcode 27.3")
+        #expect(try note("27.2", [max("building", freeSlots: 0)]) == "Max: building its VM image with Xcode 27.3")
+        // The image on its way beats a newer Xcode at hand; one that failed does not.
+        let newer = machine("Mini", xcodeVersions: ["28.0"])
+        #expect(try note("27.3", [max("building"), newer])
+            == "Max: building its VM image with Xcode 27.3; Mini: Xcode 27.3 not installed")
+        #expect(try note("27.3", [max("failed", error: "no space"), newer]) == nil)
+        #expect(try note("27.3", [max("failed", error: "no space")])
+            == "Max: could not build its VM image with Xcode 27.3: no space")
+        // Meanwhile a job for the old Xcode builds with the image that is there.
+        #expect(try note("27.2", [max("building")]) == nil)
+        #expect(HangarServerApp.passingReasons(.preparingVMImage(xcode: "27.3", state: "building")))
+        #expect(!HangarServerApp.passingReasons(.vmImageFailed(xcode: "27.3", error: "no space")))
+    }
+
+    /// A slot the image build holds, or waits for, is not a job's.
+    @Test func slotsTheWorkerHoldsTakeNoJobs() {
+        var vm = VMReport(
+            slots: 2, configuredSlots: 2, freeSlots: 1, storageFreeGB: 150, networkFilter: true, images: [Self.image], heldSlots: 1)
+        #expect(vmMachine(vm, runningJobs: 0).freeSlots == 1)
+        #expect(vmMachine(vm, runningJobs: 1).freeSlots == 0)
+        // The very first image: nothing for the owner to do.
+        vm = VMReport(
+            slots: 0, configuredSlots: 2, freeSlots: 0, storageFreeGB: 150, networkFilter: true, problem: "no image",
+            imageBuild: VMImageBuildInfo(state: "building", xcode: "27.3"))
+        #expect(Scheduler.ineligibility(of: job(), on: vmMachine(vm), minFreeDiskGB: 20)
+            == [.preparingVMImage(xcode: "27.3", state: "building")])
+    }
+
+    /// The simulators are those of the image the job gets, not of any on the Mac.
+    @Test func aFallbackImageWithoutTheSimulatorDoesNotTakeTheTest() {
+        let mini = vmMachine(VMReport(
+            slots: 1, configuredSlots: 1, freeSlots: 1, storageFreeGB: 150, networkFilter: true, images: [
+                VMImageInfo(name: "xcode-27.3", macOS: "26.6", xcode: "27.3"),
+                VMImageInfo(name: "xcode-26.4", macOS: "26.6", xcode: "26.4", simulatorRuntimes: ["iOS 26.4"]),
+            ]))
+        #expect(Scheduler.ineligibility(of: job(xcode: "27.2", simulator: .iOS), on: mini, minFreeDiskGB: 20)
+            == [.simulatorMissing("iOS")])
     }
 
     @Test func pinnedJobWaitsForItsMachine() {

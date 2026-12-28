@@ -68,14 +68,14 @@ private struct FixedSource: KnownNumberSource {
     }
 
     func report(
-        _ machine: Machine, freeDiskGB: Double = 100, vm: VMReport? = nil, running: [UUID] = []
+        _ machine: Machine, freeDiskGB: Double = 100, vm: VMReport? = nil, running: [UUID] = [], xcode: String = "27.2"
     ) throws {
         // A VM Mac in these tests is one the owner allowed VM builds on.
         if vm != nil { _ = try machines.setVMBuilds(id: machine.id, true) }
         try machines.updateReport(
             id: machine.id,
             report: MachineReport(
-                macOSVersion: "26.0", xcodes: [InstalledXcode(version: "27.2", build: "A1", path: "/Applications/Xcode.app")],
+                macOSVersion: "26.0", xcodes: [InstalledXcode(version: xcode, build: "A1", path: "/Applications/Xcode.app")],
                 chip: "M4", performanceCores: 4, memoryGB: 16, freeDiskGB: freeDiskGB, onACPower: true, tools: ["git": "2.45"],
                 canSignWithoutPrompt: true, runningJobIDs: running, vm: vm),
             seenAt: now)
@@ -357,6 +357,23 @@ private struct FixedSource: KnownNumberSource {
         try await loop.tick()
         let assigned = try #require(try builds.job(id: secondID))
         #expect(assigned.status == .assigned && assigned.machineID == macBook.id && assigned.queueNote == nil)
+    }
+
+    /// A Mac that restarts, or a server that does, must not move a build to a newer Xcode elsewhere; one that is off
+    /// must not hold it up for good.
+    @Test func aSilentMacsXcodeIsWaitedForTenMinutes() async throws {
+        let mini = try machines.create(name: "mini").0
+        // Offline from here on: silent for 100 s.
+        try await tickThrough(seconds: 100)
+        try report(mini, xcode: "27.3")
+        let (_, jobID) = try await deploy()
+        for _ in 0..<8 {
+            try await tickThrough(seconds: 60)
+            try report(mini, xcode: "27.3")
+        }
+        #expect(try builds.job(id: jobID)?.queueNote == "MacBook Pro: offline; mini: Xcode 27.2 not installed")
+        try await tickThrough(seconds: 24)
+        #expect(try builds.job(id: jobID)?.machineID == mini.id)
     }
 
     @Test func aVMMacTakesAJobPerReadySlotAndExplainsWhenItHasNone() async throws {

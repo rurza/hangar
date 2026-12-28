@@ -103,8 +103,14 @@ public struct JobRunInfo: Codable, Equatable, Sendable {
     public var xcodeVersion: String?
     /// "27B48".
     public var xcodeBuild: String?
+    /// The Xcode the workflow asks for, only when the job runs with a newer one because no Mac has it.
+    public var requestedXcode: String?
 
-    public init(machineName: String? = nil, workerVersion: String? = nil, xcodeVersion: String? = nil, xcodeBuild: String? = nil) {
+    public init(
+        machineName: String? = nil, workerVersion: String? = nil, xcodeVersion: String? = nil, xcodeBuild: String? = nil,
+        requestedXcode: String? = nil
+    ) {
+        self.requestedXcode = requestedXcode
         self.machineName = machineName
         self.workerVersion = workerVersion
         self.xcodeVersion = xcodeVersion
@@ -115,7 +121,8 @@ public struct JobRunInfo: Codable, Equatable, Sendable {
     public func merging(_ other: JobRunInfo) -> JobRunInfo {
         JobRunInfo(
             machineName: other.machineName ?? machineName, workerVersion: other.workerVersion ?? workerVersion,
-            xcodeVersion: other.xcodeVersion ?? xcodeVersion, xcodeBuild: other.xcodeBuild ?? xcodeBuild)
+            xcodeVersion: other.xcodeVersion ?? xcodeVersion, xcodeBuild: other.xcodeBuild ?? xcodeBuild,
+            requestedXcode: other.requestedXcode ?? requestedXcode)
     }
 }
 

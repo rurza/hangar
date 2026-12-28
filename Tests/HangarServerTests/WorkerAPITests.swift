@@ -299,6 +299,36 @@ final class ManualNow: Sendable {
         }
     }
 
+    /// The Xcode a workflow names was replaced: an old worker, which looks up only what it is given, is told the one the
+    /// machine has, and the job's page says what happened.
+    @Test func aJobOnANewerXcodeIsToldWhichAndSaysSo() async throws {
+        let setup = try await Setup(workflowFile: """
+            version: 1
+            workflows:
+              testflight:
+                project: Legilo.xcodeproj
+                xcode: "27.1"
+                actions: [{ scheme: Legilo, platform: macos, export: app-store-connect }]
+            """)
+        try setup.fixture.server.machines.updateReport(id: setup.machine.id, report: Self.report(), seenAt: Self.t0)
+        try await setup.fixture.test { client in
+            let assignment = try await client.execute(uri: "/api/v1/worker/jobs/next?wait=0", method: .get, headers: setup.auth) {
+                try decode(JobAssignment.self, $0)
+            }
+            #expect(assignment.workflow.xcode == "27.2")
+            #expect(assignment.requestedXcode == "27.1")
+            let path = "/api/v1/worker/jobs/\(assignment.job.id.uuidString)"
+            try await client.execute(uri: "\(path)/start", method: .post, headers: setup.auth) { _ in }
+            try await client.execute(
+                uri: "\(path)/info", method: .post, headers: setup.auth,
+                body: try body(JobRunInfo(xcodeVersion: "27.2", xcodeBuild: "27C5"))
+            ) { response throws in
+                #expect(try decode(Job.self, response).runInfo == JobRunInfo(
+                    machineName: "studio", xcodeVersion: "27.2", xcodeBuild: "27C5", requestedXcode: "27.1"))
+            }
+        }
+    }
+
     @Test func lostJobReasonSaysWhereWhenAndWhat() {
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         let utc = TimeZone(identifier: "UTC")!

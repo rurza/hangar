@@ -63,11 +63,14 @@ public struct HeartbeatResponse: Codable, Equatable, Sendable {
     /// The owner asked to import an identity from this Mac's keychain (Settings › Signing): export it and send it to
     /// `POST keychain-exports/{id}`. Nil when nothing is asked, and from an older server.
     public var keychainExport: KeychainExportRequest?
+    /// Builds are paused on this Mac: a VM worker then starts no image build either. Nil from an older server.
+    public var paused: Bool?
 
     public init(
         cancelJobIDs: [UUID] = [], workerUpdate: WorkerUpdate? = nil, xcodesNeeded: [String]? = nil,
-        keychainExport: KeychainExportRequest? = nil
+        keychainExport: KeychainExportRequest? = nil, paused: Bool? = nil
     ) {
+        self.paused = paused
         self.keychainExport = keychainExport
         self.cancelJobIDs = cancelJobIDs
         self.workerUpdate = workerUpdate

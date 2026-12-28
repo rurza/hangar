@@ -78,14 +78,24 @@ public struct MachineSnapshot: Sendable {
     /// The Developer ID identities in the Mac's own keychain (a VM Mac exports outside its VMs, so its host's count);
     /// nil when its worker does not report them.
     public var developerIDIdentities: [KeychainIdentity]?
+    /// Offline, but heard from a moment ago: it probably restarts or updates, and comes back with what it had.
+    public var recentlySeen: Bool
+    /// A VM machine's simulator runtimes by the Xcode version of the image that has them; nil: `simulatorRuntimes`.
+    public var simulatorRuntimesByXcode: [String: [String]]?
+    /// The image a VM machine's worker makes for a new Xcode, or could not make.
+    public var imageBuild: VMImageBuildInfo?
 
     public init(
         id: UUID, name: String, isOnline: Bool, freeSlots: Int, runningJobs: Int, xcodeVersions: [String],
         tools: Set<String>, freeDiskGB: Double, performanceCores: Int, onACPower: Bool, canSign: Bool,
         simulatorRuntimes: [String] = [], capabilities: Set<String> = [], paused: Bool = false,
         vm: Bool = false, vmNotReady: String? = nil, vmOwnIdentity: Bool = false,
-        developerIDIdentities: [KeychainIdentity]? = nil
+        developerIDIdentities: [KeychainIdentity]? = nil, recentlySeen: Bool = false,
+        simulatorRuntimesByXcode: [String: [String]]? = nil, imageBuild: VMImageBuildInfo? = nil
     ) {
+        self.recentlySeen = recentlySeen
+        self.simulatorRuntimesByXcode = simulatorRuntimesByXcode
+        self.imageBuild = imageBuild
         self.developerIDIdentities = developerIDIdentities
         self.vmOwnIdentity = vmOwnIdentity
         self.vm = vm
@@ -104,6 +114,24 @@ public struct MachineSnapshot: Sendable {
         self.performanceCores = performanceCores
         self.onACPower = onACPower
         self.canSign = canSign
+    }
+
+    /// What a job without a free slot waits for when the worker itself holds one; nil when only jobs hold them.
+    var slotTakenByImageBuild: Ineligibility? {
+        guard let imageBuild, imageBuild.state != VMImageBuildInfo.failed else { return nil }
+        return .preparingVMImage(xcode: imageBuild.xcode, state: imageBuild.state)
+    }
+
+    /// Why this machine has no Xcode for a job asking for `requested`: an image that would do is on its way, could not
+    /// be made, or there is none.
+    func missingXcode(_ requested: String) -> Ineligibility {
+        if let imageBuild, XcodeVersion.pick([imageBuild.xcode], requested: requested) != nil {
+            if imageBuild.isComing { return .preparingVMImage(xcode: imageBuild.xcode, state: imageBuild.state) }
+            if imageBuild.state == VMImageBuildInfo.failed {
+                return .vmImageFailed(xcode: imageBuild.xcode, error: imageBuild.error ?? "unknown error")
+            }
+        }
+        return vm ? .noVMImage(requested) : .xcodeMissing(requested)
     }
 
     /// Whether the Mac can sign a Developer ID export of `teamID` (nil: of any team) by itself. One whose worker does
@@ -135,6 +163,10 @@ public enum Ineligibility: Equatable, Sendable, CustomStringConvertible {
     case vmNotReady(String)
     /// A VM machine without an image of this Xcode version.
     case noVMImage(String)
+    /// A VM machine that makes the image this job waits for, or whose last free slot making one takes.
+    case preparingVMImage(xcode: String, state: String)
+    /// A VM machine that could not make the image this job needs, and why.
+    case vmImageFailed(xcode: String, error: String)
     /// A VM archive while the server has no usable signing identity, and why ("… create or import one in Settings ›
     /// Signing").
     case noSigningIdentity(String)
@@ -148,6 +180,12 @@ public enum Ineligibility: Equatable, Sendable, CustomStringConvertible {
         case .paused: "builds paused"
         case .vmNotReady(let problem): "VM builds not ready: \(problem)"
         case .noVMImage(let version): "no VM image with Xcode \(version)"
+        case .preparingVMImage(let version, VMImageBuildInfo.waiting):
+            "about to build its VM image with Xcode \(version) (waits for a free VM)"
+        case .preparingVMImage(let version, VMImageBuildInfo.savingStates):
+            "finishing its VM image with Xcode \(version)"
+        case .preparingVMImage(let version, _): "building its VM image with Xcode \(version)"
+        case .vmImageFailed(let version, let error): "could not build its VM image with Xcode \(version): \(error)"
         case .noSigningIdentity(let problem), .noDeveloperID(let problem): problem
         case .xcodeMissing(let version): "Xcode \(version) not installed"
         case .lowDisk(let free, let minimum): "only \(Self.gigabytes(free)) GB free (needs \(Self.gigabytes(minimum)) GB)"
@@ -199,10 +237,10 @@ public enum Scheduler {
             var reasons: [String: [Ineligibility]] = [:]
             var eligible: [Int] = []
             // A pinned job belongs to its Mac: no other one is weighed, or named in why it waits.
+            let verdicts = ineligibility(of: job, on: machines, minFreeDiskGB: minFreeDiskGB)
             for (index, machine) in machines.enumerated()
             where job.pinnedMachineID == nil || job.pinnedMachineID == machine.id {
-                let blockers = ineligibility(of: job, on: machine, minFreeDiskGB: minFreeDiskGB)
-                if blockers.isEmpty { eligible.append(index) } else { reasons[machine.name] = blockers }
+                if verdicts[index].isEmpty { eligible.append(index) } else { reasons[machine.name] = verdicts[index] }
             }
             guard let best = eligible.min(by: { rank(machines[$0]) < rank(machines[$1]) }) else {
                 plan.waiting[job.id] = reasons
@@ -233,8 +271,58 @@ public enum Scheduler {
             .joined(separator: "; ")
     }
 
-    /// Empty when the machine can take the job. An offline machine reports only that, since its data is stale.
+    /// Why each machine (in the given order) cannot take the job; empty when it can. The machines are judged together,
+    /// because which Xcode a job gets depends on all of them:
+    ///
+    /// 1. While a usable machine has an Xcode matching the request, only such machines take the job.
+    /// 2. Otherwise, while a usable machine is making a VM image that matches, the job waits for that.
+    /// 3. Otherwise the job gets the nearest newer version a usable machine has (`XcodeVersion.pick`): an update
+    ///    replaced the one the workflow names, and waiting for it would never end.
+    ///
+    /// Usable: the machine could take the job now or once its running work ends. One that is offline, paused, out of
+    /// disk with nothing running or without the tools does not make others wait for its Xcode, but one silent only for
+    /// a moment (`recentlySeen`) does, so a restart does not build a release with another Xcode.
+    static func ineligibility(of job: QueuedJob, on machines: [MachineSnapshot], minFreeDiskGB: Double) -> [[Ineligibility]] {
+        let usable = machines.filter { isUsable($0, for: job, minFreeDiskGB: minFreeDiskGB) }
+        let offers = usable.compactMap { XcodeVersion.pick($0.xcodeVersions, requested: job.xcode) }
+        let matches = { XcodeVersion.matches(requested: job.xcode, installed: $0) }
+        let accepted: (String) -> Bool
+        if offers.contains(where: matches) || usable.contains(where: { machine in
+            machine.imageBuild.map { $0.isComing && matches($0.xcode) } ?? false
+        }) {
+            accepted = matches
+        } else if let nearest = XcodeVersion.pick(offers, requested: job.xcode) {
+            accepted = { matches($0) || !XcodeVersion.isOlder(nearest, than: $0) }
+        } else {
+            // None is usable: each says what keeps it, by what it would build with itself.
+            accepted = { _ in true }
+        }
+        return machines.map { ineligibility(of: job, on: $0, minFreeDiskGB: minFreeDiskGB, acceptingXcode: accepted) }
+    }
+
+    private static func isUsable(_ machine: MachineSnapshot, for job: QueuedJob, minFreeDiskGB: Double) -> Bool {
+        guard machine.isOnline || machine.recentlySeen else { return false }
+        var machine = machine
+        machine.isOnline = true
+        return ineligibility(of: job, on: machine, minFreeDiskGB: minFreeDiskGB, acceptingXcode: { _ in true }).allSatisfy {
+            switch $0 {
+            case .busy, .preparingVMImage, .xcodeMissing, .noVMImage, .vmImageFailed: true
+            case .lowDisk: machine.runningJobs > 0
+            default: false
+            }
+        }
+    }
+
+    /// The one-machine case of the above.
     static func ineligibility(of job: QueuedJob, on machine: MachineSnapshot, minFreeDiskGB: Double) -> [Ineligibility] {
+        ineligibility(of: job, on: [machine], minFreeDiskGB: minFreeDiskGB)[0]
+    }
+
+    /// Empty when the machine can take the job with an Xcode `accepted` allows. An offline machine reports only that,
+    /// since its data is stale.
+    private static func ineligibility(
+        of job: QueuedJob, on machine: MachineSnapshot, minFreeDiskGB: Double, acceptingXcode accepted: (String) -> Bool
+    ) -> [Ineligibility] {
         if let pinned = job.pinnedMachineID, pinned != machine.id { return [.notPinned] }
         guard machine.isOnline else { return [.offline] }
         // An outdated worker could not even read the assignment; its other data says nothing about this job.
@@ -244,9 +332,11 @@ public enum Scheduler {
         if machine.paused { reasons.append(.paused) }
         // A VM machine with no ready slot says why, not that it is busy.
         if let problem = machine.vmNotReady { reasons.append(.vmNotReady(problem)) }
-        else if machine.freeSlots <= 0 { reasons.append(.busy) }
-        if !machine.xcodeVersions.contains(where: { XcodeVersion.matches(requested: job.xcode, installed: $0) }) {
-            reasons.append(machine.vm ? .noVMImage(job.xcode) : .xcodeMissing(job.xcode))
+        else if machine.freeSlots <= 0 { reasons.append(machine.slotTakenByImageBuild ?? .busy) }
+        let xcode = XcodeVersion.pick(machine.xcodeVersions, requested: job.xcode).flatMap { accepted($0) ? $0 : nil }
+        if xcode == nil {
+            let missing = machine.missingXcode(job.xcode)
+            if !reasons.contains(missing) { reasons.append(missing) }
         }
         if machine.freeDiskGB < minFreeDiskGB {
             reasons.append(.lowDisk(freeGB: machine.freeDiskGB, minimumGB: minFreeDiskGB))
@@ -263,7 +353,8 @@ public enum Scheduler {
             reasons.append(.noDeveloperID(problem))
         }
         if let platform = job.simulatorPlatform,
-            !machine.simulatorRuntimes.contains(where: { $0.hasPrefix(platform.ciName + " ") })
+            !(xcode.flatMap { machine.simulatorRuntimesByXcode?[$0] } ?? machine.simulatorRuntimes)
+                .contains(where: { $0.hasPrefix(platform.ciName + " ") })
         {
             reasons.append(.simulatorMissing(platform.ciName))
         }

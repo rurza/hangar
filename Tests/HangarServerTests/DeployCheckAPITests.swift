@@ -99,6 +99,19 @@ private struct DescriptionASC: AppStoreConnectClient {
         #expect(check.machines.first?.problems == ["Xcode 27.2 not installed"])
     }
 
+    /// The deploy goes ahead, with word of the Xcode it gets.
+    @Test func aReplacedXcodeIsANotice() async throws {
+        let fixture = try fixture()
+        _ = try addMachine(fixture, "mini", report: report(xcode: "27.3"))
+        let check = try await check(fixture)
+        #expect(check.canDeploy && check.warnings.isEmpty)
+        #expect(check.notices.first == DeployCheckNotice(
+            code: "xcode-replaced",
+            message: "The workflow asks for Xcode 27.2, which no available Mac has: it will be built with Xcode 27.3. Set `xcode` in the workflow to 27.3 to silence this."))
+        _ = try addMachine(fixture, "max", report: report())
+        #expect(!(try await self.check(fixture)).notices.contains { $0.code == "xcode-replaced" })
+    }
+
     @Test func aTestJobOnAnOutdatedWorkerBlocksOnlyTheTest() async throws {
         let fixture = try fixture()
         fixture.host.state.withLock { $0.files[WorkflowFile.path] = testWorkflow }

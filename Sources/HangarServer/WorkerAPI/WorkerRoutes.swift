@@ -43,7 +43,7 @@ extension HangarServerApp {
                 cancelJobIDs: cancel.sorted { $0.uuidString < $1.uuidString },
                 workerUpdate: workerUpdate(reportedSHA256: input.report.binarySHA256),
                 xcodesNeeded: try builds.xcodesNeeded(),
-                keychainExport: keychainImports.handOut(to: machine.id, now: now)))
+                keychainExport: keychainImports.handOut(to: machine.id, now: now), paused: machine.paused))
         }
 
         // The answer to a `keychainExport` this machine was handed: the identity, imported as the owner's
@@ -97,6 +97,13 @@ extension HangarServerApp {
             let job = try running(workerJob(context))
             var info = try await request.decode(as: JobRunInfo.self, context: context)
             info.machineName = nil
+            // Judged here, against what the workflow asks for: an older worker does not know it got another one.
+            info.requestedXcode = nil
+            if let used = info.xcodeVersion, let asked = try builds.workflow(buildID: job.buildID)?.xcode,
+                XcodeVersion.fallbackNote(requested: asked, used: used) != nil
+            {
+                info.requestedXcode = asked
+            }
             try builds.mergeRunInfo(jobID: job.id, info)
             let updated = try current(job.id)
             events.publish(.server(.job(updated)))
@@ -271,17 +278,31 @@ extension HangarServerApp {
         for job in try builds.jobs(status: [.assigned]) where job.machineID == machineID {
             guard try builds.dispatchedAt(jobID: job.id) == nil else { continue }
             guard let build = try builds.build(id: job.buildID), let app = try apps.find(slugOrID: build.appID.uuidString),
-                let workflow = try builds.workflow(buildID: build.id)
+                var workflow = try builds.workflow(buildID: build.id)
             else { throw IncompleteJob(jobID: job.id) }
+            let requestedXcode = try resolveXcode(of: &workflow, machineID: machineID)
             let assignment = JobAssignment(
                 job: job, app: app, workflow: workflow.forJob(running: job.action), workflowName: build.workflow, buildNumber: build.buildNumber, commit: build.commit, ref: build.ref,
                 environment: try variables.resolvedEntries(appID: app.id, workflow: build.workflow),
                 signingIdentity: try assignmentIdentity(job: job, machineID: machineID),
-                appStoreConnectKey: try assignmentKey(job: job, machineID: machineID))
+                appStoreConnectKey: try assignmentKey(job: job, machineID: machineID), requestedXcode: requestedXcode)
             // Claimed only once assembled, so a job whose assignment cannot be put together is not marked handed out.
             if try builds.markDispatched(jobID: job.id, machineID: machineID, at: now()) { return assignment }
         }
         return nil
+    }
+
+    /// Names the Xcode the machine will build with when it has none matching the workflow's, as the scheduler judged it
+    /// (`XcodeVersion.pick`), and returns what the workflow asked for then: a worker from before the rule looks up only
+    /// the version it is given, and would fail the job.
+    private func resolveXcode(of workflow: inout Workflow, machineID: UUID) throws -> String? {
+        guard let report = try machines.find(nameOrID: machineID.uuidString)?.report else { return nil }
+        let asked = workflow.xcode
+        guard let used = XcodeVersion.pick(report.vm?.xcodeVersions ?? report.xcodes.map(\.version), requested: asked),
+            !XcodeVersion.matches(requested: asked, installed: used)
+        else { return nil }
+        workflow.xcode = used
+        return asked
     }
 
     /// The server's App Store Connect key, for the `xcodebuild` steps and App Store Connect calls a worker runs itself:

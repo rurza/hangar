@@ -12,11 +12,16 @@ public struct SchedulerConfig: Sendable {
     /// Ticks further apart than this (or a clock that went back) mean the server was not running meanwhile: stopped,
     /// upgrading or asleep. Machines then get a whole `machineTimeout` to report again before they count as lost.
     public var resumeGap: TimeInterval
+    /// How long a silent machine still counts as having its Xcode: a job for a version only it has waits this long
+    /// before it is built with a newer one elsewhere. Longer than a worker update or a Mac's restart.
+    public var xcodeGrace: TimeInterval
 
     public init(
         minFreeDiskGB: Double = 20, machineTimeout: TimeInterval = 120, assignmentTimeout: TimeInterval = 60,
-        tickInterval: Duration = .seconds(2), resumeGap: TimeInterval = 30
+        tickInterval: Duration = .seconds(2), resumeGap: TimeInterval = 30,
+        xcodeGrace: TimeInterval = 600
     ) {
+        self.xcodeGrace = xcodeGrace
         self.minFreeDiskGB = minFreeDiskGB
         self.machineTimeout = machineTimeout
         self.assignmentTimeout = assignmentTimeout
@@ -148,7 +153,13 @@ public actor SchedulerLoop {
 
     private func assignQueuedJobs(_ machines: [Machine], now: Date) throws {
         let running = try Self.runningCounts(builds)
-        let snapshots = machines.map { Self.snapshot($0, runningJobs: running[$0.id] ?? 0, now: now) }
+        let snapshots = machines.map { machine in
+            var snapshot = Self.snapshot(machine, runningJobs: running[machine.id] ?? 0, now: now)
+            // As for lost machines: the server's own absence is not the machine's silence.
+            let seen = max(machine.lastSeenAt ?? .distantPast, listeningSince ?? .distantPast)
+            snapshot.recentlySeen = machine.report != nil && now.timeIntervalSince(seen) <= config.xcodeGrace
+            return snapshot
+        }
 
         let queued = try builds.jobs(status: [.queued])
         let signingProblem = queued.isEmpty ? nil : signingProblem()
@@ -244,16 +255,22 @@ public actor SchedulerLoop {
                 paused: machine.paused)
         }
         if let vm = report.vm {
+            let imageComing = vm.imageBuild?.isComing == true && vm.images.isEmpty
             return MachineSnapshot(
                 id: machine.id, name: machine.name, isOnline: machine.isOnline(now: now),
-                freeSlots: max(0, vm.slots - runningJobs), runningJobs: runningJobs, xcodeVersions: vm.xcodeVersions,
+                freeSlots: max(0, vm.slots - runningJobs - vm.heldSlots), runningJobs: runningJobs, xcodeVersions: vm.xcodeVersions,
                 tools: [], freeDiskGB: vm.storageFreeGB, performanceCores: report.performanceCores,
                 onACPower: report.onACPower, canSign: true,
                 simulatorRuntimes: Array(Set(vm.images.flatMap(\.simulatorRuntimes))).sorted(),
                 capabilities: Set(report.capabilities), paused: machine.paused, vm: true,
                 vmNotReady: machine.vmBuilds
-                    ? (vm.slots > 0 ? nil : (vm.problem ?? "no VM slot is ready")) : Self.vmBuildsNotAllowed,
-                vmOwnIdentity: vm.ownIdentity, developerIDIdentities: report.developerIDIdentities)
+                    // The worker is making its first image: jobs wait for that, not for the owner.
+                    ? (vm.slots > 0 || imageComing ? nil : (vm.problem ?? "no VM slot is ready")) : Self.vmBuildsNotAllowed,
+                vmOwnIdentity: vm.ownIdentity, developerIDIdentities: report.developerIDIdentities,
+                simulatorRuntimesByXcode: Dictionary(
+                    vm.images.compactMap { image in image.xcode.map { ($0, image.simulatorRuntimes) } },
+                    uniquingKeysWith: { first, _ in first }),
+                imageBuild: vm.imageBuild)
         }
         return MachineSnapshot(
             id: machine.id, name: machine.name, isOnline: machine.isOnline(now: now), freeSlots: freeSlots,
