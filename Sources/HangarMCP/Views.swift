@@ -52,6 +52,8 @@ enum Views {
         var queueNote: String?
         var failureReason: String?
         var tests: TestOutputs?
+        /// Set when the job runs with a newer Xcode than its workflow names.
+        var xcodeNote: String?
         /// A Developer ID archive's notarization: Apple's submission ID and its status ("Accepted").
         var notarization: Notarization?
         var startedAt: Date?
@@ -141,7 +143,12 @@ enum Views {
             currentStep: job.steps.first { $0.status == .running }?.name,
             failedStep: job.steps.first { $0.status == .failed }?.name,
             steps: job.steps.map { "\($0.name): \($0.status.rawValue)" }, queueNote: job.queueNote,
-            failureReason: job.failureReason, tests: TestOutputs(job.outputs), notarization: Notarization(job.outputs),
+            failureReason: job.failureReason, tests: TestOutputs(job.outputs),
+            // Versions only: what ran is the build's own word, and text from it would need a warning.
+            xcodeNote: job.runInfo.flatMap { info in
+                guard let asked = info.requestedXcode, let used = info.xcodeVersion, XcodeVersion.isVersion(used) else { return nil }
+                return XcodeVersion.fallbackNote(requested: asked, used: used)
+            }, notarization: Notarization(job.outputs),
             startedAt: job.startedAt,
             finishedAt: job.finishedAt, logExcerpt: excerpt)
     }

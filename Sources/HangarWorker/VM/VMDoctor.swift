@@ -95,7 +95,7 @@ public struct VMDoctor: Sendable {
         checks.append(VMCheck(
             id: "image", title: "Xcode image", ok: !images.isEmpty,
             detail: images.isEmpty
-                ? "no VM image with Xcode yet" + (making?.isComing == true ? "; the worker is making one" : "")
+                ? "no VM image with Xcode yet" + (making.map { $0.isComing ? "; the worker is making one" : " (\(Self.describe($0)))" } ?? "")
                 : "Xcode \(versions.isEmpty ? "?" : versions.joined(separator: ", "))",
             command: images.isEmpty && making?.isComing != true ? commands.vmSetup : nil))
         // Not required: jobs go on in the images there are. The row also tells an older server's page.

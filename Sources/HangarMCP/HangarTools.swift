@@ -406,7 +406,8 @@ public struct HangarTools: Sendable {
             description: """
                 A dry run of start_build: whether every action of the workflow has a Mac that can run it now, judged by \
                 the scheduler's own rules. `blocking` actions cannot run anywhere (offline, missing Xcode, tools, \
-                signing, simulator, outdated worker); `warnings` only wait (busy, low disk); `workflowProblems` say why \
+                signing, simulator, outdated worker); `warnings` only wait (busy, low disk, a VM image being built); a notice `xcode-replaced` \
+                says the build gets a newer Xcode than the workflow names, since no Mac has that one; `workflowProblems` say why \
                 the build would fail on any Mac (a test action on a scheme without tests), and start_build refuses \
                 those. Reserves nothing.
                 """,
@@ -655,7 +656,7 @@ public struct HangarTools: Sendable {
     var listMachines: MCPTool {
         MCPTool(
             name: "list_machines", title: "List build Macs",
-            description: "The build Macs: online, paused (builds turned off: no new jobs until its owner resumes it), running jobs, Xcode versions, simulator runtimes, tools, signing, free disk, and VM builds (vm: slots and images, when every job there runs in a VM). Never tokens.",
+            description: "The build Macs: online, paused (builds turned off: no new jobs until its owner resumes it), running jobs, Xcode versions, simulator runtimes, tools, signing, free disk, and VM builds (vm: slots and images, when every job there runs in a VM; vm.imageBuild is the image the worker is making by itself for a new Xcode, or why it failed). A job whose Xcode no usable Mac has is built with the nearest newer one, never an older one. Never tokens.",
             inputSchema: Schema.object([:]), hints: .read
         ) { _ in
             try .json(try await api.machines().map { Views.machine($0, now: now()) })

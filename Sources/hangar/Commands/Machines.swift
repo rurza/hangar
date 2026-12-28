@@ -26,6 +26,10 @@ struct Machines: AsyncParsableCommand {
                 let vm = report?.vm
                 var state = (machine.isOnline(now: now) ? "online" : "offline") + (machine.paused ? ", paused" : "")
                 if let vm { state += vm.slots > 0 ? ", VM" : ", VM not ready" }
+                if let build = vm?.imageBuild {
+                    state += build.state == VMImageBuildInfo.failed
+                        ? ", Xcode \(build.xcode) image failed" : ", making Xcode \(build.xcode) image"
+                }
                 return [
                     machine.name,
                     state,

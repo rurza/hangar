@@ -184,8 +184,11 @@ public struct VMReport: Codable, Equatable, Sendable {
         imageBuild = try container.decodeIfPresent(VMImageBuildInfo.self, forKey: .imageBuild)
     }
 
-    /// The Xcode versions a job can get on this machine: those of its images.
-    public var xcodeVersions: [String] { images.compactMap(\.xcode) }
+    /// The Xcode versions a job can get on this machine: those of its images, each once (two builds of one version may
+    /// have an image each for a while).
+    public var xcodeVersions: [String] {
+        images.compactMap(\.xcode).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+    }
 }
 
 /// `POST /api/v1/worker/jobs/{id}/token`: a bearer token that works only for that job's own worker routes (start,

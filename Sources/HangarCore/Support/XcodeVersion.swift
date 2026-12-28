@@ -18,7 +18,7 @@ public enum XcodeVersion {
             for item in matching.dropFirst() where isOlder(version(best), than: version(item)) { best = item }
             return best
         }
-        guard requested.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ Int($0) != nil }) else { return nil }
+        guard isVersion(requested) else { return nil }
         let newer = available.filter { !isOlder(version($0), than: requested) }
         guard var nearest = newer.first else { return nil }
         for item in newer.dropFirst() where isOlder(version(item), than: version(nearest)) { nearest = item }
@@ -36,6 +36,11 @@ public enum XcodeVersion {
     /// "workflow asks for Xcode 27.2; built with 27.3", for a job whose Xcode is not the one asked for; nil when it is.
     public static func fallbackNote(requested: String, used: String) -> String? {
         matches(requested: requested, installed: used) ? nil : "workflow asks for Xcode \(requested); built with \(used)"
+    }
+
+    /// Numbers with dots between them, and nothing else.
+    public static func isVersion(_ text: String) -> Bool {
+        text.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { Int($0) != nil }
     }
 
     /// By number, with missing parts as zeros: "27.2" and "27.2.0" are the same version.

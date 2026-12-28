@@ -700,7 +700,7 @@ function workflowEditor({ app, stored: initial, context }) {
       options,
       unknownLabel: (text) => `Xcode ${text} · no Mac has it`,
       placeholder: '27.2',
-      hint: `Matched as a prefix: ${example} picks any installed ${example}.x.`,
+      hint: `Matched as a prefix: ${example} picks any installed ${example}.x. When no Mac has it any more, builds use the nearest newer Xcode and say so.`,
       note: [
         machines !== null && versions.length === 0
           ? h('p', { class: 'wf-note wf-note-warning' }, 'No Mac has reported Xcode yet. ', h('a', { href: '/machines', 'data-link': true }, 'Add a Mac'))
@@ -1400,13 +1400,17 @@ function workflowEditor({ app, stored: initial, context }) {
     return schemesFor(suggestion?.schemes, platform, kind);
   }
 
-  /** Xcode versions the Macs report, newest first, with the Macs that have each. */
+  /** Xcode versions a job can get, newest first, with the Macs that have each: a VM Mac's images', or its host's. */
   function xcodeVersions() {
     const byVersion = new Map();
     for (const machine of machines ?? []) {
-      for (const xcode of machine.report?.xcodes ?? []) {
-        if (!xcode.version) continue;
-        byVersion.set(xcode.version, unique([...(byVersion.get(xcode.version) ?? []), machine.name]));
+      const vm = machine.report?.vm;
+      const versions = vm
+        ? [...(vm.images ?? []).map((image) => image.xcode), vm.imageBuild?.xcode]
+        : (machine.report?.xcodes ?? []).map((xcode) => xcode.version);
+      for (const version of versions) {
+        if (!version) continue;
+        byVersion.set(version, unique([...(byVersion.get(version) ?? []), machine.name]));
       }
     }
     return [...byVersion.entries()]

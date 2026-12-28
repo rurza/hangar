@@ -90,7 +90,9 @@ function vmLine(vm) {
  */
 function vmChecklist(vm) {
   const ready = (vm?.slots ?? 0) > 0;
-  let rows = (Array.isArray(vm?.checks) ? vm.checks : []).map((check) => ({
+  // The image being made for a new Xcode has a note of its own (`xcodeDrift`).
+  const checks = (Array.isArray(vm?.checks) ? vm.checks : []).filter((check) => check.id !== 'imageBuild' || !vm.imageBuild);
+  let rows = checks.map((check) => ({
     id: String(check.id ?? ''),
     title: String(check.title ?? ''),
     ok: Boolean(check.ok),
@@ -130,10 +132,12 @@ function buildUserWarning(report) {
 
 /**
  * On a VM Mac, the host's Xcodes that no image was built from (by build, else by version), newest first, as the
- * card's note: `{ title, note, command }`, or null. Jobs get the images' Xcode, so a new Xcode on the Mac is used
- * only once an image is built from it.
+ * card's note: `{ title, note, command, progress }`, or null. Jobs get the images' Xcode, so a new Xcode on the Mac is
+ * used only once an image is built from it. The worker builds it by itself for the Mac's main Xcode and says how far it
+ * is (`vm.imageBuild`): `progress` is true while there is nothing for the owner to do. The command is for a build that
+ * keeps failing, an Xcode kept next to the main one, and a worker from before it did this.
  */
-function xcodeDrift(report) {
+function xcodeDrift(report, { paused = false, now = new Date() } = {}) {
   const vm = report?.vm;
   if (!vm) return null;
   const images = (vm.images ?? []).filter((image) => image.xcode);
@@ -141,16 +145,55 @@ function xcodeDrift(report) {
     .filter((xcode) => !images.some((image) => (image.xcodeBuild ? image.xcodeBuild === xcode.build : image.xcode === xcode.version)))
     .sort((a, b) => b.version.localeCompare(a.version, 'en', { numeric: true }));
   if (missing.length === 0 || images.length === 0) return null;
+  const making = vm.imageBuild;
+  if (making?.xcode) {
+    const others = `Builds asking for Xcode ${making.xcode} wait for it; the others use the images there are.`;
+    if (making.state === 'failed') {
+      const next = making.nextAttemptAt ? new Date(making.nextAttemptAt) : null;
+      const retry = next && next > now
+        ? `The worker tries again at ${attemptTime.format(next)}. `
+        : 'The worker looks again every minute. ';
+      return {
+        title: `The VM image for Xcode ${making.xcode} could not be built`,
+        note: `${sentence(making.error || 'Unknown error')} ${retry}To do it by hand, pause builds and run:`,
+        command: vm.setupCommand ?? null, progress: false,
+      };
+    }
+    if (making.state === 'savingStates') {
+      return {
+        title: `Finishing the VM image for Xcode ${making.xcode}`,
+        note: 'Builds can use it already; the worker is saving its VMs’ states.', command: null, progress: true,
+      };
+    }
+    if (making.state === 'waiting' && paused) {
+      return {
+        title: `Xcode ${making.xcode} has no VM image yet`,
+        note: 'The worker builds one once you resume builds.', command: null, progress: true,
+      };
+    }
+    return making.state === 'waiting'
+      ? { title: `About to build the VM image for Xcode ${making.xcode}`, note: `The worker starts as soon as Xcode is fully installed and a VM is free. ${others}`, command: null, progress: true }
+      : { title: `Building the VM image for Xcode ${making.xcode}`, note: `The worker does this by itself, usually in 10 to 20 minutes. ${others}`, command: null, progress: true };
+  }
   const newest = missing[0];
   const versions = joinList(missing.map((xcode) => xcode.version));
   let command = vm.setupCommand ?? null;
   if (command && newest.path && newest.path !== '/Applications/Xcode.app') command += ` --xcode ${shellQuote(newest.path)}`;
   return {
     title: `Xcode ${versions} on this Mac ${missing.length === 1 ? 'has' : 'have'} no VM image yet`,
-    note: `Builds use the image’s Xcode until one is built from Xcode ${newest.version} (about 10 minutes). `
-      + 'Pause builds first: the worker restarts at the end.',
-    command,
+    note: newest.path && newest.path !== '/Applications/Xcode.app'
+      ? `The worker looks after the Mac’s main Xcode only. If a workflow needs ${newest.version}, pause builds and run this (about 10 minutes; the worker restarts at the end):`
+      : 'The worker builds one by itself within a few minutes. If this is still here in half an hour, pause builds and run this (about 10 minutes; the worker restarts at the end):',
+    command, progress: false,
   };
+}
+
+const attemptTime = new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit' });
+
+/** An error message as a sentence of its own. */
+function sentence(text) {
+  const start = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/.test(start) ? start : `${start}.`;
 }
 
 /** A path as a shell word: quoted only when it needs to be. */

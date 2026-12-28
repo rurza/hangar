@@ -51,7 +51,7 @@ function stepStages(step, job) {
 /**
  * The job's "where and with what" line: "rurzomac-mini · Worker 0.5.0 (a1c9b45d) · Xcode 27.2 (27B48)". `machine`
  * is the machine as the server lists it now; a removed machine falls back to the name the job kept. A queued job with a
- * machine is a pinned build's: "rurzomac · Up next".
+ * machine is a pinned build's: "rurzomac · Up next". A job on a newer Xcode than its workflow names says so.
  */
 function jobRunLine(job, machine) {
   const info = job?.runInfo ?? {};
@@ -60,7 +60,7 @@ function jobRunLine(job, machine) {
   // A pinned build's next job already has its Mac: it is next there, or waits for its builds to be resumed.
   if (job?.status === 'queued' && job.machineID) parts.push(machine?.paused ? 'Builds paused' : 'Up next');
   if (info.workerVersion) parts.push(`Worker ${info.workerVersion}`);
-  if (info.xcodeVersion) parts.push(`Xcode ${info.xcodeVersion}${info.xcodeBuild ? ` (${info.xcodeBuild})` : ''}`);
+  if (info.xcodeVersion) parts.push(`Xcode ${info.xcodeVersion}${info.xcodeBuild ? ` (${info.xcodeBuild})` : ''}${info.requestedXcode ? `, workflow asks for ${info.requestedXcode}` : ''}`);
   return parts.join(' · ');
 }
 

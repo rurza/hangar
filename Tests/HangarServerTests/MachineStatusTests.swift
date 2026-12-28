@@ -99,6 +99,29 @@ import Testing
         #expect(try drift(#"{"xcodes": [{"version": "27.2", "build": "17C52"}]}"#) == "none")
     }
 
+    /// The worker makes the image itself: no command to run while it does, and the reason when it cannot.
+    @Test func theImageTheWorkerMakesSaysHowFarItIs() throws {
+        func drift(_ build: String, paused: Bool = false) throws -> String {
+            try Self.run(#"""
+                {"xcodes": [{"version": "27.3", "build": "17D10", "path": "/Applications/Xcode.app"}],
+                 "vm": {"slots": 1, "setupCommand": "sudo hw vm setup", "imageBuild": \#(build),
+                        "images": [{"name": "xcode-27.2", "xcode": "27.2", "xcodeBuild": "17C52"}]}}
+                """#, """
+                (() => { const d = xcodeDrift(input, { paused: \(paused), now: new Date('2026-12-28T10:00:00Z') });
+                         return `${d.progress} | ${d.title} | ${d.command} | ${d.note}`; })()
+                """)
+        }
+        #expect(try drift(#"{"state": "building", "xcode": "27.3"}"#)
+            .hasPrefix("true | Building the VM image for Xcode 27.3 | null | The worker does this by itself"))
+        #expect(try drift(#"{"state": "waiting", "xcode": "27.3"}"#, paused: true)
+            == "true | Xcode 27.3 has no VM image yet | null | The worker builds one once you resume builds.")
+        let failed = try drift(#"{"state": "failed", "xcode": "27.3", "error": "the guest said no", "nextAttemptAt": "2026-12-28T10:15:00Z"}"#)
+        #expect(failed.hasPrefix("false | The VM image for Xcode 27.3 could not be built | sudo hw vm setup | The guest said no. The worker tries again at "))
+        // The checklist does not say it twice.
+        #expect(try Self.run(#"{"slots": 1, "imageBuild": {"state": "building"}, "checks": [{"id": "imageBuild"}, {"id": "image"}]}"#,
+            "vmChecklist(input).rows.map((row) => row.id).join()") == "image")
+    }
+
     @Test func aVMMacSaysWhatItsArchivesSignWith() throws {
         func line(_ vm: String, _ signing: String) throws -> String {
             try Self.run(#"{"vm": \#(vm), "signing": \#(signing)}"#, """

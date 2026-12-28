@@ -315,7 +315,7 @@ function reportView(machine, jobInfo, signing) {
         activity,
         h('p', { class: 'card-detail' }, load.detail))),
     report.vm ? vmView(report.vm, machine.vmBuilds) : null,
-    driftView(xcodeDrift(report)),
+    driftView(xcodeDrift(report, { paused: machine.paused })),
     // Once VM builds are ready; until then the checklist is the one thing to act on.
     (report.vm?.slots ?? 0) > 0 ? vmSigningView(vmSigningLine(report.vm, signing)) : null,
     h('dl', { class: 'facts' },
@@ -412,6 +412,8 @@ function vmSigningView(line) {
 /** `xcodeDrift`'s note, or nothing. */
 function driftView(drift) {
   if (!drift) return null;
+  // On its way by itself: a note, not a warning.
+  if (drift.progress) return h('p', { class: 'card-note' }, `${drift.title}. ${drift.note}`);
   return h('div', { class: 'signing signing-warning' },
     h('span', { class: 'signing-icon', 'aria-hidden': 'true' }, '!'),
     h('div', null,

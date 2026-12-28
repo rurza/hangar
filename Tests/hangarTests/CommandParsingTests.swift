@@ -266,7 +266,7 @@ import Testing
     }
 
     @Test func machinesListShowsAVMMacsSlotsAndImages() {
-        func machine(_ name: String, slots: Int) -> Machine {
+        func machine(_ name: String, slots: Int, imageBuild: String? = nil) -> Machine {
             Machine(
                 id: UUID(), name: name, maxConcurrentJobs: 1, lastSeenAt: H.t0,
                 report: MachineReport(
@@ -275,13 +275,18 @@ import Testing
                     canSignWithoutPrompt: true, runningJobIDs: [UUID()],
                     vm: VMReport(
                         slots: slots, configuredSlots: 2, freeSlots: max(slots - 1, 0), storageFreeGB: 120,
-                        networkFilter: slots > 0, images: [VMImageInfo(name: "xcode-27.2", macOS: "26.6.2", xcode: "27.2")])),
+                        networkFilter: slots > 0, images: [VMImageInfo(name: "xcode-27.2", macOS: "26.6.2", xcode: "27.2")],
+                        imageBuild: imageBuild.map { VMImageBuildInfo(state: $0, xcode: "27.3") })),
                 createdAt: H.t0)
         }
-        let text = Machines.List.render([machine("mini", slots: 2), machine("studio", slots: 0)], now: H.t0, timeZone: H.utc)
+        let text = Machines.List.render(
+            [machine("mini", slots: 2), machine("studio", slots: 0), machine("max", slots: 1, imageBuild: "building"), machine("air", slots: 1, imageBuild: "failed")],
+            now: H.t0, timeZone: H.utc)
         let lines = text.split(separator: "\n").map(String.init)
         #expect(lines.contains { $0.hasPrefix("mini") && $0.contains("online, VM ") && $0.contains("1/2") && $0.contains("27.2") && !$0.contains("26.1") })
         #expect(lines.contains { $0.hasPrefix("studio") && $0.contains("online, VM not ready") })
+        #expect(lines.contains { $0.hasPrefix("max") && $0.contains("online, VM, making Xcode 27.3 image") })
+        #expect(lines.contains { $0.hasPrefix("air") && $0.contains("online, VM, Xcode 27.3 image failed") })
     }
 
     @Test func logsFallsBackFromJobToBuild() async throws {
