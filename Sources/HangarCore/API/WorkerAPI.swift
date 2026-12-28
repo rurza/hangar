@@ -17,11 +17,16 @@ public struct JobAssignment: Codable, Equatable, Sendable {
     /// archive, test, export and upload, or a VM Mac's host-side export and upload. Never in `environment`, and a VM
     /// host never passes it to its guest.
     public var appStoreConnectKey: AppStoreConnectKey?
+    /// The Xcode the workflow asks for, when no Mac has it and `workflow.xcode` names the newer one this Mac builds
+    /// with instead (`XcodeVersion.pick`): a worker from before the rule then builds too. Nil when it has it.
+    public var requestedXcode: String?
 
     public init(
         job: Job, app: App, workflow: Workflow, workflowName: String, buildNumber: Int, commit: String, ref: String,
-        environment: [EnvEntry], signingIdentity: JobSigningIdentity? = nil, appStoreConnectKey: AppStoreConnectKey? = nil
+        environment: [EnvEntry], signingIdentity: JobSigningIdentity? = nil, appStoreConnectKey: AppStoreConnectKey? = nil,
+        requestedXcode: String? = nil
     ) {
+        self.requestedXcode = requestedXcode
         self.signingIdentity = signingIdentity
         self.appStoreConnectKey = appStoreConnectKey
         self.job = job

@@ -347,10 +347,13 @@ public struct JobRunner: Sendable {
             }
             log("unlocked the job's keychain (\(keychain.path))")
         }
-        guard let xcode = XcodeVersion.best(try await locator.installed(), requested: workflow.xcode) else {
+        guard let xcode = XcodeVersion.pick(try await locator.installed(), requested: workflow.xcode) else {
             throw PreparationError.xcodeNotInstalled(workflow.xcode)
         }
         log("using Xcode \(xcode.version) (\(xcode.build)) at \(xcode.path)")
+        if let note = XcodeVersion.fallbackNote(requested: assignment.requestedXcode ?? workflow.xcode, used: xcode.version) {
+            log("warning: " + note)
+        }
         await reportInfo(jobID: assignment.job.id, JobRunInfo(xcodeVersion: xcode.version, xcodeBuild: xcode.build))
         let developerDir = xcode.path + "/Contents/Developer"
         let testDestination = action.kind == .test ? try await destination(for: action, developerDir: developerDir) : nil

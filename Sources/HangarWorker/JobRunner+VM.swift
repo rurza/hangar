@@ -263,8 +263,9 @@ extension JobRunner {
     ) async throws -> Prepared {
         let requested = assignment.workflow.xcode
         let installed = try await locator.installed()
-        guard let xcode = XcodeVersion.best(installed, requested: requested) ?? XcodeVersion.newest(installed, after: requested)
-        else { throw PreparationError.xcodeNotInstalled(requested) }
+        guard let xcode = XcodeVersion.pick(installed, requested: requested) else {
+            throw PreparationError.xcodeNotInstalled(requested)
+        }
         log("exporting on \(machineName) with Xcode \(xcode.version) (\(xcode.build)), outside the VM")
         guard let key = assignment.appStoreConnectKey else { throw PreparationError.appStoreConnectKeyMissing }
         for directory in [layout.temporaryRoot, layout.temporary] {

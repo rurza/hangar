@@ -607,6 +607,7 @@ struct ImmediateClock: Clock {
         let host = fixture.host(FakeEngine())
         #expect(host.image(forXcode: "27.2")?.metadata.name == "xcode-27.2")
         #expect(host.image(forXcode: "27")?.metadata.name == "xcode-27.2")
-        #expect(host.image(forXcode: "26.4") == nil)
+        #expect(host.image(forXcode: "26.4")?.metadata.name == "xcode-27.2")
+        #expect(host.image(forXcode: "27.3") == nil)
     }
 }

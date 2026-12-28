@@ -52,14 +52,9 @@ public struct VMHost: Sendable {
         storage.imageNames().compactMap { name in try? VMImage(directory: storage.image(name)) }
     }
 
-    /// The job image whose Xcode matches `requested` best: the highest matching version.
+    /// The job image a job asking for `requested` gets (`XcodeVersion.pick`).
     public func image(forXcode requested: String) -> VMImage? {
-        let candidates = images().filter { $0.metadata.isJobImage }
-        let xcodes = candidates.compactMap { image in
-            image.metadata.xcode.map { InstalledXcode(version: $0, build: image.metadata.xcodeBuild ?? "", path: image.directory.path) }
-        }
-        guard let best = XcodeVersion.best(xcodes, requested: requested) else { return nil }
-        return candidates.first { $0.directory.path == best.path }
+        VMImage.pick(images(), xcode: requested)
     }
 }
 
@@ -73,6 +68,14 @@ public struct VMImage: Sendable, Equatable {
         self.directory = directory
         metadata = try VMBundleFile.read(VMImageMetadata.self, at: directory.metadata)
         config = try VMBundleFile.read(TartConfig.self, at: directory.config)
+    }
+
+    /// The job image of `images` for a job asking for `xcode`: of two with the same version (a beta, then the
+    /// release), the one built last.
+    static func pick(_ images: [VMImage], xcode requested: String) -> VMImage? {
+        let newestFirst = images.filter { $0.metadata.isJobImage && $0.metadata.xcode != nil }
+            .sorted { $0.metadata.createdAt > $1.metadata.createdAt }
+        return XcodeVersion.pick(newestFirst, requested: requested, version: { $0.metadata.xcode ?? "" })
     }
 
     public func hardwareModel() throws -> Data {

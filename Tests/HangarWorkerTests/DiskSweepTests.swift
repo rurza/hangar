@@ -201,8 +201,11 @@ private struct Disk {
         // Unknown needs or unknown Xcodes: nothing goes.
         #expect(plan(disk, SweepContext(now: Disk.now, hostXcodes: host)).isEmpty)
         #expect(plan(disk, SweepContext(now: Disk.now, xcodesNeeded: [])).isEmpty)
-        #expect(plan(disk, SweepContext(now: Disk.now, xcodesNeeded: ["26"], hostXcodes: host))
+        #expect(plan(disk, SweepContext(now: Disk.now, xcodesNeeded: ["28"], hostXcodes: host))
             == ["VM image xcode-27.1 (Xcode 27.1)", "VM image xcode-27.2 (Xcode 27.2)"])
+        // No image has 26: a queued job for it gets the nearest newer one, which stays.
+        #expect(plan(disk, SweepContext(now: Disk.now, xcodesNeeded: ["26"], hostXcodes: host))
+            == ["VM image xcode-27.2 (Xcode 27.2)"])
         // A queued job asks for 27.2: its image stays. "27" picks the newest, which stays anyway.
         #expect(plan(disk, SweepContext(now: Disk.now, xcodesNeeded: ["27.2", "27"], hostXcodes: host))
             == ["VM image xcode-27.1 (Xcode 27.1)"])

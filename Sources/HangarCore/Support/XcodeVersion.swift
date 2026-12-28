@@ -7,18 +7,44 @@ public enum XcodeVersion {
         return zip(wanted, have).allSatisfy { $0 == $1 }
     }
 
-    /// The highest installed version matching the request.
-    public static func best(_ installed: [InstalledXcode], requested: String) -> InstalledXcode? {
-        installed
-            .filter { matches(requested: requested, installed: $0.version) }
-            .max { components($0.version).lexicographicallyPrecedes(components($1.version)) }
+    /// What a request gets out of `available`, everywhere Hangar chooses an Xcode (the scheduler, a VM job's image,
+    /// a local build, an export, the disk sweep): the highest version matching it; without one, the nearest newer
+    /// version, so a job is not stranded once an update replaced the version it names. The next major counts only when
+    /// this one has nothing newer: every Mac moves on in the end, and a build that says so beats one that never runs.
+    /// Never an older version. Of two equal versions the first listed wins, so list the newest build first.
+    public static func pick<Item>(_ available: [Item], requested: String, version: (Item) -> String) -> Item? {
+        let matching = available.filter { matches(requested: requested, installed: version($0)) }
+        if var best = matching.first {
+            for item in matching.dropFirst() where isOlder(version(best), than: version(item)) { best = item }
+            return best
+        }
+        guard requested.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ Int($0) != nil }) else { return nil }
+        let newer = available.filter { !isOlder(version($0), than: requested) }
+        guard var nearest = newer.first else { return nil }
+        for item in newer.dropFirst() where isOlder(version(item), than: version(nearest)) { nearest = item }
+        return nearest
     }
 
-    /// The highest installed version, when it is higher than `version`.
-    public static func newest(_ installed: [InstalledXcode], after version: String) -> InstalledXcode? {
-        installed
-            .filter { components(version).lexicographicallyPrecedes(components($0.version)) }
-            .max { components($0.version).lexicographicallyPrecedes(components($1.version)) }
+    public static func pick(_ available: [InstalledXcode], requested: String) -> InstalledXcode? {
+        pick(available, requested: requested, version: \.version)
+    }
+
+    public static func pick(_ available: [String], requested: String) -> String? {
+        pick(available, requested: requested, version: { $0 })
+    }
+
+    /// "workflow asks for Xcode 27.2; built with 27.3", for a job whose Xcode is not the one asked for; nil when it is.
+    public static func fallbackNote(requested: String, used: String) -> String? {
+        matches(requested: requested, installed: used) ? nil : "workflow asks for Xcode \(requested); built with \(used)"
+    }
+
+    /// By number, with missing parts as zeros: "27.2" and "27.2.0" are the same version.
+    public static func isOlder(_ version: String, than other: String) -> Bool {
+        var left = components(version), right = components(other)
+        let count = max(left.count, right.count)
+        left += Array(repeating: 0, count: count - left.count)
+        right += Array(repeating: 0, count: count - right.count)
+        return left.lexicographicallyPrecedes(right)
     }
 
     /// "27.2.1" → [27, 2, 1], for ordering versions.

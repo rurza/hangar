@@ -171,8 +171,8 @@ public enum DiskSweepPlan {
     static func staleJobImages(_ images: [VMImage], context: SweepContext) -> [VMImage] {
         guard let needed = context.xcodesNeeded, let host = context.hostXcodes, images.count > 1 else { return [] }
         let newest = images.max { isOlder($0, than: $1) }
-        let asXcodes = images.map { InstalledXcode(version: $0.metadata.xcode ?? "", build: $0.metadata.xcodeBuild ?? "", path: $0.directory.path) }
-        let picked = Set(needed.compactMap { XcodeVersion.best(asXcodes, requested: $0)?.path })
+        // As `VMHost.image(forXcode:)` picks: a job for an Xcode no image has keeps the newer one it gets.
+        let picked = Set(needed.compactMap { VMImage.pick(images, xcode: $0)?.directory.path })
         return images.filter { image in
             guard image.directory.path != newest?.directory.path, !picked.contains(image.directory.path),
                 let version = image.metadata.xcode
