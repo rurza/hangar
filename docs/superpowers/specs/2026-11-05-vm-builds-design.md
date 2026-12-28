@@ -925,7 +925,7 @@ What a first live update and a review added the same day:
   where it was not is thrown away. Any build can leave such a file again, and refusing the Xcode would stop the images
   for good, so the worker heals a copy (`XcodeCopy`, `XcodeSignature`): it clones the bundle into its work directory
   (VM storage is another volume, where clones do not reach), removes the files `codesign --verify --deep --strict` calls
-  added, one nested bundle a round, and goes on only when that check passes with Apple's requirement (its own signature
+  added, one nested bundle a round for as long as the step's 30 minutes last, and goes on only when that check passes with Apple's requirement (its own signature
   or the App Store's, with Xcode's identifier). Modified or missing files refuse the bundle. The clone also keeps builds
   and the App Store from changing the bundle while `tar` reads it, so the Xcode is compared right after cloning. Leaving
   files out of the `tar` instead would have left the result unverified until it is in the guest. There it is unpacked
@@ -938,8 +938,15 @@ What a first live update and a review added the same day:
 - **Newer macOS.** The Xcode's `LSMinimumSystemVersion` is compared with the base before anything is copied. Only the
   base pinned by digest in the code is imported unasked. Without a suitable one the reason is reported and nothing is
   tried or counted.
-- **The host's Xcode.** The worker reports what keeps each from being used, runs the first launch without sudo, and
-  leaves the license to the owner. The scheduler gives such a Mac no local build and no archive.
+- **The host's Xcode.** An update must never stop builds, so only a license that `xcodebuild` itself says is not
+  accepted, within the last ten minutes, keeps local builds and archives away; that is the owner's to fix. The worker
+  asks in the background, one question at a time with a limit of three minutes, and a report carries what is known: the
+  server takes a report to be at most 15 seconds old (`reportLag`). No answer is no reason to block. Whether builds or
+  exports need the first launch is unproven, so a missing or failed one is a warning. The worker runs it without sudo
+  while no job runs and builds are not paused, and again after 5, 15, 45, then every 120 minutes. Jobs wait for one that
+  runs, for ten minutes at most. On a Mac that is never idle the first try, after half an hour, has the running jobs end
+  before new ones are taken; later tries wait for an idle moment, or one that always fails would hold up builds for
+  ever. A worker update waits for a first launch. It also accepts the license, so it runs only once that is accepted.
 
 Not covered: accepting the license (or a first launch that needs root) without the owner. That takes a root helper, a
 LaunchDaemon that `vm setup` would install and that runs nothing but these two commands for an Xcode it has verified

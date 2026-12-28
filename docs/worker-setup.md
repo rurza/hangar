@@ -66,15 +66,13 @@ For the VM images, nothing to do; the Mac's own Xcode may want its license accep
 
 ### The Mac's own Xcode
 
-A Mac that builds locally builds with it, and a VM Mac exports its archives with it. After an update it may want its license accepted or its first launch run, and until then `xcodebuild` refuses everything. The worker checks both on every new Xcode and runs the first launch itself, without sudo. What is left is on the Mac's card with the exact command:
+A Mac that builds locally builds with it, and a VM Mac exports its archives with it. After an update it may want its license accepted or its first launch run. The worker checks both on every new Xcode, in the background. What it finds is on the Mac's card, with the exact command:
 
-- **The license** is yours to accept: `sudo /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -license accept`. Hangar never does it on its own.
-- **The first launch**, when it needs an administrator after all: the same with `-runFirstLaunch`.
-- **macOS asks whether to open it** (a downloaded Xcode that was never opened): open Xcode once on that Mac.
+- **The license** is yours to accept: `sudo /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -license accept`. Hangar never does it on its own. Until then `xcodebuild` refuses everything, so the Mac gets no local build and no archive that would use that Xcode. They go to another Mac, or wait with the reason in the queue note, and start by themselves within two minutes of the fix. Tests on a VM Mac go on.
+- **The first launch** the worker runs itself, without sudo, while no build runs on the Mac and builds are not paused there. On a Mac that is never idle it waits half an hour, then lets the running builds end before it takes new ones. Builds that need the Xcode wait while it runs, for ten minutes at most. When it fails, builds go on and the worker tries again after 5, 15, 45, then every 120 minutes. The card shows a warning; run the same command with `-runFirstLaunch` only if builds fail with that Xcode.
+- **No answer from `xcodebuild`** within three minutes is a warning too, and builds go on. macOS may be asking on that Mac whether to open a downloaded Xcode: open it there once.
 
-Until then the Mac gets no local build and no archive that would use that Xcode. They go to another Mac, or wait with the reason in the queue note, and start by themselves within a minute of the fix. Tests on a VM Mac go on.
-
-**What still needs you:** the three above; a newer Hangar (or `vm image import` by hand) when the new Xcode wants a newer macOS than the base image Hangar names; a macOS update on the Mac when even that image is newer than the Mac; and room, when the card says how much is missing.
+**What still needs you:** the license, and the other two if builds fail; a newer Hangar (or `vm image import` by hand) when the new Xcode wants a newer macOS than the base image Hangar names; a macOS update on the Mac when even that image is newer than the Mac; and room, when the card says how much is missing.
 
 ## How VM builds work
 
