@@ -10,9 +10,11 @@ extension VMCommand {
             abstract: "Sets up VM builds on this Mac in one go (run it with sudo; safe to run again).",
             discussion: """
                 Checks this Mac first (Apple silicon, macOS, Xcode and its license, free space, the server), then: \
-                keeps the Mac awake, accepts the Xcode license, prepares the storage (an encrypted volume of its own, outside Time Machine), turns VM builds on, installs the \
+                keeps the Mac awake, accepts the Xcode license, installs the helper that accepts later ones, prepares the storage (an encrypted volume of its own, outside Time Machine), turns VM builds on, installs the \
                 network filter, downloads the macOS image, builds the job image with this Mac's Xcode, and restarts \
                 the worker (your own launch agent, which the install command set up). Steps that are done already are skipped, so running it again finishes an interrupted setup.
+
+                The license helper: \(XcodeLicenseHelper.consent) --skip-license-helper leaves it out.
                 """)
 
         @Option(help: "The worker's configuration file. Default: the one its launchd job uses.")
@@ -27,6 +29,8 @@ extension VMCommand {
         var memoryGb: Int?
         @Option(help: "The Xcode to build the job image with. Default: /Applications/Xcode.app, else the newest /Applications/Xcode*.app.")
         var xcode: String?
+        @Flag(help: "Do not let Hangar accept the licenses of later Xcodes; you then accept each one on this Mac. A helper that is installed stays (`xcode-license uninstall` removes it).")
+        var skipLicenseHelper = false
         @Flag(help: "Print the checks and the steps without changing anything (needs no sudo).")
         var dryRun = false
 
@@ -83,7 +87,8 @@ extension VMCommand {
                 storageExists: FileManager.default.fileExists(atPath: settings.storage),
                 volumeIgnoringOwnership: VMVolume.ownershipEnabled(at: settings.storage) ? nil : VMVolume.mountPoint(of: settings.storage),
                 dataVolumeReady: VMDataVolume.isReady,
-                homeStorageExists: FileManager.default.fileExists(atPath: homeStorage))
+                homeStorageExists: FileManager.default.fileExists(atPath: homeStorage),
+                licenseHelper: skipLicenseHelper ? nil : XcodeLicenseHelper.state())
 
             VMCommand.say("VM builds for the worker running as \(target.user) (\(target.binary))")
             VMCommand.say("")
@@ -95,6 +100,10 @@ extension VMCommand {
             }
 
             let steps = VMSetup.plan(facts)
+            if steps.contains(where: { $0.actions.contains(.installLicenseHelper) }) {
+                VMCommand.say("")
+                VMCommand.say("The Xcode license helper: \(XcodeLicenseHelper.consent) To leave it out, run this with --skip-license-helper.")
+            }
             VMCommand.say("")
             if dryRun {
                 VMCommand.say("The steps (dry run: nothing is changed):")
@@ -224,6 +233,7 @@ extension VMCommand {
                 guard status == 0 else { throw VMSetupFailure("\(arguments.joined(separator: " ")) exited with status \(status)") }
             case .installNetworkFilter:
                 if let problem = try await VMCommand.installNetworkFilter(dryRun: false) { throw VMSetupFailure(problem) }
+            case .installLicenseHelper: try XcodeLicenseCommand.install()
             case .setUpDataVolume:
                 try VMDataVolume.setUp(user: target.user, say: { VMCommand.say("    " + $0) })
             case .restartWorker:
@@ -238,6 +248,7 @@ extension VMCommand {
             switch action {
             case .run(let arguments): arguments.map(GuestSSH.quote).joined(separator: " ")
             case .installNetworkFilter: target.commands.asRoot("vm", "network", "install")
+            case .installLicenseHelper: target.commands.asRoot("xcode-license", "install")
             case .setUpDataVolume:
                 """
                 diskutil apfs addVolume <the Data volume's container> APFS \(VMDataVolume.name) -stdinpassphrase \

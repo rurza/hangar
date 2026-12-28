@@ -12,12 +12,13 @@ import Testing
 
     static func facts(
         target: VMSetupTarget = owner, current: VMSettings? = nil, storage: String? = nil, images: [VMImageMetadata] = [],
-        filterProblem: String? = "not installed", licenseAccepted: Bool = false
+        filterProblem: String? = "not installed", licenseAccepted: Bool = false,
+        licenseHelper: XcodeLicenseHelper.State? = .installed
     ) -> VMSetupFacts {
         let settings = VMSettings(storage: storage ?? VMSettings.defaultStorage(home: target.home))
         return VMSetupFacts(
             target: target, settings: settings, currentSettings: current, xcode: xcode, licenseAccepted: licenseAccepted,
-            filterProblem: filterProblem, images: images, storageExists: false)
+            filterProblem: filterProblem, images: images, storageExists: false, licenseHelper: licenseHelper)
     }
 
     static func base() -> VMImageMetadata {
@@ -31,12 +32,13 @@ import Testing
     }
 
     @Test func aNewMacGetsEveryStepWithImagesMadeByTheWorkersUser() {
-        let steps = VMSetup.plan(Self.facts())
+        let steps = VMSetup.plan(Self.facts(licenseHelper: .missing))
         #expect(steps.filter { $0.done != nil }.map(\.title) == ["VM storage at /Users/adam/.hangar/vm"])
         let actions = steps.flatMap(\.actions)
         #expect(actions.first == .run(["/usr/bin/pmset", "-a", "sleep", "0", "disksleep", "0"]))
         #expect(actions.contains(.run(["/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild", "-license", "accept"])))
         #expect(actions.contains(.installNetworkFilter))
+        #expect(actions.contains(.installLicenseHelper))
         let asOwner = ["/usr/bin/sudo", "-u", "adam", "-H", "/Users/adam/.local/bin/hangar-worker"]
         let config = Self.owner.config
         #expect(actions.contains(.run(asOwner + [
@@ -60,6 +62,17 @@ import Testing
             current: settings, images: [Self.base(), Self.job()], filterProblem: nil, licenseAccepted: true))
         #expect(steps.dropFirst().allSatisfy { $0.done != nil })
         #expect(!steps.flatMap(\.actions).contains(.restartWorker))
+    }
+
+    @Test func theLicenseHelperIsInstalledWithoutARestartUnlessTheOwnerLeavesItOut() {
+        func actions(_ helper: XcodeLicenseHelper.State?) -> [VMSetupAction] {
+            VMSetup.plan(Self.facts(
+                current: VMSettings(storage: "/Users/adam/.hangar/vm"), images: [Self.base(), Self.job()], filterProblem: nil,
+                licenseAccepted: true, licenseHelper: helper)).dropFirst().flatMap(\.actions)
+        }
+        #expect(actions(.missing) == [.installLicenseHelper])
+        #expect(actions(.outdated) == [.installLicenseHelper])
+        #expect(actions(nil) == [])
     }
 
     @Test func aNewXcodeBuildGetsANewImageFromTheNewestBase() {

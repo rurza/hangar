@@ -95,6 +95,8 @@ public struct VMSetupFacts: Sendable {
     public var currentSettings: VMSettings?
     public var xcode: VMSetupXcode?
     public var licenseAccepted: Bool
+    /// Whether root accepts later Xcode licenses here (`XcodeLicenseHelper`); nil: the owner does not want that.
+    public var licenseHelper: XcodeLicenseHelper.State?
     /// The network filter's problem, nil when it is loaded.
     public var filterProblem: String?
     public var images: [VMImageMetadata]
@@ -109,8 +111,10 @@ public struct VMSetupFacts: Sendable {
     public init(
         target: VMSetupTarget, settings: VMSettings, currentSettings: VMSettings?, xcode: VMSetupXcode?,
         licenseAccepted: Bool, filterProblem: String?, images: [VMImageMetadata], storageExists: Bool,
-        volumeIgnoringOwnership: String? = nil, dataVolumeReady: Bool = false, homeStorageExists: Bool = false
+        volumeIgnoringOwnership: String? = nil, dataVolumeReady: Bool = false, homeStorageExists: Bool = false,
+        licenseHelper: XcodeLicenseHelper.State? = nil
     ) {
+        self.licenseHelper = licenseHelper
         self.target = target
         self.settings = settings
         self.currentSettings = currentSettings
@@ -158,6 +162,7 @@ public enum VMSetupAction: Sendable, Equatable {
     /// Runs a command (as root, or as the worker's user through `sudo -u`), its output shown as it comes.
     case run([String])
     case installNetworkFilter
+    case installLicenseHelper
     /// Creates (or unlocks) the encrypted VM volume and gives its storage directory to the worker's user.
     case setUpDataVolume
     /// SIGTERM to the worker's launchd job, which starts it again; a kickstart when it was not running.
@@ -218,6 +223,13 @@ public enum VMSetup {
         } else {
             steps.append(VMSetupStep(title: "Accept the Xcode license", done: "already accepted"))
         }
+        let helper: (done: String?, actions: [VMSetupAction]) = switch facts.licenseHelper {
+        case nil: ("left out: you accept each one yourself", [])
+        case .installed: ("already installed", [])
+        case .outdated, .missing: (nil, [.installLicenseHelper])
+        }
+        steps.append(VMSetupStep(
+            title: "Let Hangar accept the license of every later Xcode in your name", done: helper.done, actions: helper.actions))
 
         // On the Mac's own disk the storage gets the encrypted volume, which root makes. Storage inside the worker's
         // home is created by `vm enable` as the worker's user; elsewhere (an external SSD) root makes the directory
@@ -297,7 +309,7 @@ public enum VMSetup {
         }
 
         // Only after a change: on a Mac that is set up already, a restart would only cancel a running build.
-        let changed = steps.dropFirst(3).contains { $0.done == nil }
+        let changed = steps.dropFirst(4).contains { $0.done == nil }
         steps.append(VMSetupStep(
             title: "Restart the worker; it saves each slot's state when it starts (about a minute a slot)",
             done: changed ? nil : "not needed: nothing changed", actions: changed ? [.restartWorker] : []))
