@@ -11,7 +11,7 @@ let defaultConfigPath = defaultSupportDirectory + "/config.json"
 struct HangarWorkerCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "hangar-worker", abstract: "The Hangar build worker.",
-        subcommands: [Run.self, Doctor.self, Setup.self, Check.self, VMCommand.self])
+        subcommands: [Run.self, Doctor.self, Setup.self, Check.self, VMCommand.self, XcodeLicenseCommand.self])
 
     struct Run: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Runs the worker: heartbeats and builds assigned jobs.")
