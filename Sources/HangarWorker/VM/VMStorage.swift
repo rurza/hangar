@@ -228,6 +228,12 @@ public enum VMVolume {
         return info.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0
     }
 
+    /// Whether files clone between the two, which must exist.
+    public static func areOnOneVolume(_ a: String, _ b: String) -> Bool {
+        var first = stat(), second = stat()
+        return stat(a, &first) == 0 && stat(b, &second) == 0 && first.st_dev == second.st_dev
+    }
+
     /// The mount point of the volume holding `path` ("/Volumes/SSD"), or nil.
     public static func mountPoint(of path: String) -> String? {
         volumeInfo(of: path).map { info in

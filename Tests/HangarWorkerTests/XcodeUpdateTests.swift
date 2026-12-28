@@ -7,13 +7,13 @@ import Testing
 @testable import HangarWorker
 
 /// The tools of the Mac and of the VM an image is made in. The guest is as strict as the one of the incident: without
-/// Xcode in place, or with a quarantined one, its `xcodebuild` never gets anywhere.
+/// Xcode in place, or with a quarantined one or one that holds a file Apple did not seal, its `xcodebuild` never gets
+/// anywhere.
 private final class UpdatedMac: ProcessRunner {
     private struct State {
         var licensed = true
         var build = ""
         var guestHasXcode = false
-        var signatureChecked = false
     }
 
     private let state = Mutex(State())
@@ -32,6 +32,8 @@ private final class UpdatedMac: ProcessRunner {
             in: URL(fileURLWithPath: applications), name: "Xcode.app", version: version, build: build, minimumMacOS: minimumMacOS)
         let flag = "01c1;00000000;Safari;X"
         #expect(setxattr(tool, "com.apple.quarantine", flag, flag.utf8.count, 0, 0) == 0)
+        // And a project was built with it already.
+        try Data().write(to: URL(fileURLWithPath: xcode + stray))
         state.withLock {
             $0 = State()
             $0.build = build
@@ -39,19 +41,25 @@ private final class UpdatedMac: ProcessRunner {
     }
 
     private var tool: String { xcode + "/Contents/Developer/usr/bin/xcodebuild" }
-    private var isQuarantined: Bool { getxattr(tool, "com.apple.quarantine", nil, 0, 0, 0) >= 0 }
+    /// What Xcode's build service leaves in its own bundle.
+    private let stray = "/Contents/MacOS/App.dependency-scan.dia"
 
     func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome {
         let script = command.arguments.last ?? ""
         switch command.executable {
-        case "/usr/bin/codesign": state.withLock { $0.signatureChecked = true }
+        case "/bin/cp": return try await LiveProcessRunner().run(command, onLine: onLine)
+        case "/usr/bin/codesign":
+            if FileManager.default.fileExists(atPath: script + stray) {
+                return ProcessOutcome(exitCode: 1, output: "a sealed resource is missing or invalid\nfile added: \(script + stray)")
+            }
         case tool:
             let licensed = state.withLock { $0.licensed }
             if command.arguments == ["-license", "check"], !licensed { return ProcessOutcome(exitCode: 69, output: "") }
         case "/bin/sh" where script.contains("/usr/bin/tar"):
-            let strips = script.contains("xattr -s -d com.apple.quarantine")
-            let quarantined = isQuarantined
-            state.withLock { $0.guestHasXcode = $0.signatureChecked && (strips || !quarantined) }
+            let copy = script.components(separatedBy: "tar -C ").dropFirst().first?.components(separatedBy: " -cf").first ?? ""
+            let intact = FileManager.default.fileExists(atPath: copy + "/Xcode.app/Contents/MacOS/Xcode")
+                && !FileManager.default.fileExists(atPath: copy + "/Xcode.app" + stray)
+            state.withLock { $0.guestHasXcode = intact && script.contains("xattr -s -d com.apple.quarantine") }
         case "/usr/bin/ssh":
             if script.contains("xcodebuild"), !state.withLock({ $0.guestHasXcode }) {
                 return ProcessOutcome(exitCode: 1, output: "xcodebuild hangs in _dyld_start")

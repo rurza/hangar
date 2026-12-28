@@ -1,5 +1,6 @@
 import Foundation
 import HangarCore
+import Synchronization
 import Testing
 
 @testable import HangarWorker
@@ -108,9 +109,13 @@ import Testing
         let engine = FakeEngine()
         var xcode: String { fixture.root + "/Applications/Xcode.app" }
         var builder: VMImageBuilder {
-            var host = fixture.host(engine, runner: runner)
+            var host = fixture.host(engine, runner: CopyingRunner(scripted: runner))
             host.clock = ImmediateClock()
             return VMImageBuilder(host: host, progress: { _ in })
+        }
+        /// What is left of the copies of Xcode.
+        var copies: [String] {
+            (try? FileManager.default.contentsOfDirectory(atPath: fixture.root + "/work/" + XcodeCopy.directoryName)) ?? []
         }
         var images: [String] {
             get throws { try FileManager.default.contentsOfDirectory(atPath: fixture.storage.images).sorted() }
@@ -136,54 +141,147 @@ import Testing
         }
     }
 
-    /// The incident: an Xcode downloaded with Safari is quarantined, and the first `xcodebuild` in the guest waited for
-    /// ever for someone to answer Gatekeeper. The script runs here for real, with a `sudo` that does nothing.
-    @Test func theCopyInTheGuestLosesItsQuarantineBeforeItGetsItsPlace() async throws {
+    /// The two scripts of the guest run here for real, with a `sudo` that does nothing. A guest that ran anything of a
+    /// bundle macOS objects to is lost, so neither a quarantined nor a broken one may get to its place.
+    @Test func theCopyInTheGuestGetsItsPlaceOnlyIntact() async throws {
         let root = NSTemporaryDirectory() + "hangar-install-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: root) }
         let fileManager = FileManager.default
-        for directory in ["bin", "host/My Xcode.app/Contents", "guest"] {
+        let app = root + "/host/Xcode.app"
+        for directory in ["bin", "host/Xcode.app/Contents/MacOS", "host/Xcode.app/Contents/Resources", "guest"] {
             try fileManager.createDirectory(atPath: root + "/" + directory, withIntermediateDirectories: true)
         }
         try "#!/bin/sh\nshift\nexec \"$@\"\n".write(toFile: root + "/bin/sudo", atomically: true, encoding: .utf8)
         try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root + "/bin/sudo")
-        let tool = "My Xcode.app/Contents/xcodebuild"
+        try fileManager.copyItem(atPath: "/usr/bin/true", toPath: app + "/Contents/MacOS/Xcode")
+        let plist = ["CFBundleExecutable": "Xcode", "CFBundleIdentifier": "test.xcode"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: app + "/Contents/Info.plist"))
+        let tool = "Xcode.app/Contents/Resources/tool"
         try Data("tool".utf8).write(to: URL(fileURLWithPath: root + "/host/" + tool))
-        try fileManager.createSymbolicLink(atPath: root + "/host/My Xcode.app/dangling", withDestinationPath: "nowhere")
+        func sh(_ script: String) async throws -> Int32 {
+            try await LiveProcessRunner().run(ProcessCommand(
+                executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": root + "/bin:/usr/bin:/bin:/usr/sbin:/sbin"]),
+                onLine: { _ in }).exitCode
+        }
+        #expect(try await sh("codesign --force --sign - \(GuestSSH.quote(app))") == 0)
         for (name, value) in [("com.apple.quarantine", "01c1;00000000;Safari;X"), ("com.example.signature", "kept")] {
             #expect(setxattr(root + "/host/" + tool, name, value, value.utf8.count, 0, 0) == 0)
         }
-        func install(_ script: String) async throws -> Int32 {
-            let quoted = GuestSSH.quote(root + "/host")
-            return try await LiveProcessRunner().run(ProcessCommand(
-                executable: "/bin/sh", arguments: ["-c", "tar -C \(quoted) -cf - 'My Xcode.app' | (\(script))"],
-                environment: ["PATH": root + "/bin:/usr/bin:/bin:/usr/sbin:/sbin"]), onLine: { _ in }).exitCode
-        }
         func has(_ name: String, _ path: String) -> Bool { getxattr(path, name, nil, 0, 0, 0) >= 0 }
-        let script = VMImageBuilder.installScript(bundle: "My Xcode.app", applications: root + "/guest")
-        let installed = root + "/guest/Xcode.app/Contents/xcodebuild"
-        #expect(try await install(script) == 0)
+        let tar = "tar -C \(GuestSSH.quote(root + "/host")) -cf - Xcode.app"
+        let unpack = VMImageBuilder.unpackScript(applications: root + "/guest")
+        let place = VMImageBuilder.placeScript(applications: root + "/guest", requirement: #"identifier "test.xcode""#)
+        let installed = root + "/guest/" + tool
+
+        #expect(try await sh("\(tar) | (\(unpack))") == 0)
+        #expect(!fileManager.fileExists(atPath: installed))
+        #expect(try await sh(place) == 0)
         #expect(!has("com.apple.quarantine", installed) && has("com.example.signature", installed))
         #expect(try fileManager.contentsOfDirectory(atPath: root + "/guest") == ["Xcode.app"])
-
-        // Were the flag to survive, the bundle would never get to where something runs it.
-        try fileManager.removeItem(atPath: root + "/guest/Xcode.app")
-        #expect(try await install(script.replacingOccurrences(of: "xattr -s -d", with: "true")) != 0)
-        #expect(!fileManager.fileExists(atPath: root + "/guest/Xcode.app"))
         // This Mac's own copy keeps its flag.
         #expect(has("com.apple.quarantine", root + "/host/" + tool))
+
+        // Were the flag to survive, the build would end there.
+        #expect(try await sh("\(tar) | (\(unpack.replacingOccurrences(of: "xattr -s -d", with: "true")))") != 0)
+        // A stray file, however it got there; and a signer who is not Apple.
+        #expect(try await sh("\(tar) | (\(unpack))") == 0)
+        #expect(try await sh(VMImageBuilder.placeScript(applications: root + "/guest")) != 0)
+        try Data().write(to: URL(fileURLWithPath: root + "/guest/.hangar-xcode/Xcode.app/Contents/Resources/stray"))
+        #expect(try await sh(place) != 0)
+        #expect(!fileManager.fileExists(atPath: root + "/guest/Xcode.app"))
     }
 
-    /// Without Gatekeeper in the guest, only an Xcode Apple signed goes into an image.
+    /// In the guest nobody can vouch for it, so only an Xcode Apple signed goes into an image.
     @Test func anXcodeAppleDidNotSignIsNotBuiltIn() async throws {
         let setup = try Setup()
         defer { setup.fixture.cleanUp() }
-        setup.runner.script({ $0.executable == "/usr/bin/codesign" }, lines: ["\(setup.xcode): a sealed resource is missing or invalid"], exitCode: 1)
+        setup.runner.script({ $0.executable == "/usr/bin/codesign" }, lines: ["\(setup.xcode): code object is not signed at all"], exitCode: 1)
         await #expect(throws: VMImageBuildError.notApplesXcode(
-            setup.xcode, detail: "\(setup.xcode): a sealed resource is missing or invalid")
+            setup.xcode, detail: "\(setup.xcode): code object is not signed at all")
         ) { try await setup.build() }
         #expect(setup.engine.machines.isEmpty)
-        #expect(try setup.images == ["vanilla", "xcode-27.2"])
+        #expect(try setup.images == ["vanilla", "xcode-27.2"] && setup.copies.isEmpty)
+    }
+
+    /// The Mac's Xcode is only read: what does not belong leaves the copy, which is what the VM gets.
+    @Test func theVMGetsAHealedCopyAndTheMacsXcodeStaysAsItIs() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        let stray = "/Contents/MacOS/HeraldUI.dependency-scan.dia"
+        try Data().write(to: URL(fileURLWithPath: setup.xcode + stray))
+        let copy = setup.fixture.root + "/work/.xcode-copies/xcode-27.3/Xcode.app"
+        let lines = Mutex<[String]>([])
+        let streamed = Mutex<[Bool]>([])
+        setup.runner.script({ command in
+            guard command.executable == "/bin/sh" else { return false }
+            #expect(command.arguments.last?.contains("tar -C \(GuestSSH.quote((copy as NSString).deletingLastPathComponent)) ") == true)
+            streamed.withLock {
+                $0 = [FileManager.default.fileExists(atPath: copy + "/Contents/MacOS/Xcode"), FileManager.default.fileExists(atPath: copy + stray)]
+            }
+            return true
+        }, lines: [], exitCode: 1)
+        var builder = setup.builder
+        builder.host.runner = Objecting(base: CopyingRunner(scripted: setup.runner), stray: stray)
+        builder.progress = { line in lines.withLock { $0.append(line) } }
+        await #expect(throws: GuestCommandError.self) {
+            try await builder.build(from: "vanilla", xcodePath: setup.xcode, name: nil, platforms: [])
+        }
+        #expect(streamed.withLock { $0 } == [true, false])
+        #expect(lines.withLock { $0.contains("  left out, not part of Apple's Xcode: Contents/MacOS/HeraldUI.dependency-scan.dia") })
+        #expect(FileManager.default.fileExists(atPath: setup.xcode + stray))
+        #expect(setup.copies.isEmpty)
+    }
+
+    /// `codesign` as long as the file at `stray` is in the bundle.
+    private struct Objecting: ProcessRunner {
+        let base: CopyingRunner
+        let stray: String
+
+        func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome {
+            let file = (command.arguments.last ?? "") + stray
+            guard command.executable == "/usr/bin/codesign", FileManager.default.fileExists(atPath: file) else {
+                return try await base.run(command, onLine: onLine)
+            }
+            return ProcessOutcome(exitCode: 1, output: "Xcode.app: a sealed resource is missing or invalid\nfile added: \(file)")
+        }
+    }
+
+    /// Without the work directory, or with an Xcode on another volume, the copy is made in VM storage.
+    @Test func withoutAWorkDirectoryTheCopyIsMadeInVMStorage() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        var host = setup.builder.host
+        host.workDirectory = nil
+        let partial = host.storage.partialImage("xcode-27.3")
+        let original = try #require(XcodeFingerprint(path: setup.xcode))
+        let copy = try await XcodeCopy.make(of: setup.xcode, original: original, for: partial, host: host)
+        #expect(copy.path == partial.path + "/xcode/Xcode.app")
+        #expect(try VMImageBuilder.xcodeVersion(at: copy.path).build == "17D50")
+        copy.remove()
+        #expect(!FileManager.default.fileExists(atPath: copy.directory))
+    }
+
+    /// `/Applications/Xcode.app` may be a link to the real one; and what an interrupted build left is replaced.
+    @Test func aLinkedXcodeIsCopiedWhole() async throws {
+        let setup = try Setup()
+        defer { setup.fixture.cleanUp() }
+        let link = setup.fixture.root + "/Applications/Linked.app"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "Xcode.app")
+        let host = setup.builder.host
+        let left = XcodeCopy.directory(for: "xcode-27.3", workDirectory: setup.fixture.root + "/work") + "/Xcode.app/old"
+        try FileManager.default.createDirectory(atPath: left, withIntermediateDirectories: true)
+        let original = try #require(XcodeFingerprint(path: link))
+        let copy = try await XcodeCopy.make(of: link, original: original, for: host.storage.partialImage("xcode-27.3"), host: host)
+        defer { copy.remove() }
+        #expect(!FileManager.default.fileExists(atPath: left))
+        #expect(try FileManager.default.attributesOfItem(atPath: copy.path)[.type] as? FileAttributeType == .typeDirectory)
+        #expect(try VMImageBuilder.xcodeVersion(at: copy.path).build == "17D50")
+        // Another build of the same image keeps its hands off.
+        await #expect(throws: VMImageBuildError.beingBuilt("xcode-27.3")) {
+            try await XcodeCopy.make(of: link, original: original, for: host.storage.partialImage("xcode-27.3"), host: host)
+        }
+        #expect(FileManager.default.fileExists(atPath: copy.path))
     }
 
     /// A guest that hangs fails the attempt with the step's name, and its VM and files go.
@@ -243,7 +341,7 @@ import Testing
         let setup = try Setup()
         defer { setup.fixture.cleanUp() }
         setup.runner.script({ [fixture = setup.fixture] command in
-            guard command.executable == "/bin/sh" else { return false }
+            guard command.executable == "/bin/cp" else { return false }
             try? XcodeLocatorTests.makeXcode(
                 in: URL(fileURLWithPath: fixture.root + "/Applications"), name: "Xcode.app", version: "27.4", build: "17E10")
             return true

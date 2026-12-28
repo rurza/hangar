@@ -54,19 +54,6 @@ struct XcodeSignature: Sendable {
         throw VMImageBuildError.notApplesXcode(original, detail: "still not intact without \(leftOut.count) files Apple did not sign")
     }
 
-    /// Reads the whole bundle (about a minute). Throws `VMImageBuildError.notApplesXcode` when it does not pass.
-    func verify(_ path: String) async throws {
-        let outcome = try await runner.run(
-            ProcessCommand(
-                executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "-R=" + requirement, path],
-                environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]),
-            onLine: { _ in })
-        guard outcome.exitCode == 0 else {
-            let detail = outcome.output.split(separator: "\n").suffix(2).joined(separator: " | ")
-            throw VMImageBuildError.notApplesXcode(path, detail: detail.isEmpty ? "codesign exited with \(outcome.exitCode)" : detail)
-        }
-    }
-
     /// What `codesign --verify --deep --strict --verbose=1` says about the first bundle that is not intact.
     private struct Finding {
         var lines: [String]

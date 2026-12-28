@@ -106,7 +106,7 @@ public struct VMImageBuilder: Sendable {
         let base: VMImage
         do { base = try VMImage(directory: storage.image(baseName)) } catch { throw VMImageBuildError.noBaseImage(baseName) }
         let xcode = try Self.xcodeVersion(at: xcodePath)
-        let original = XcodeFingerprint(path: xcodePath)
+        guard let original = XcodeFingerprint(path: xcodePath) else { throw VMImageBuildError.xcodeUnreadable(xcodePath) }
         if let needs = Self.minimumMacOS(at: xcodePath), !base.metadata.runsSoftware(needing: needs) {
             throw VMImageBuildError.macOSTooOld(xcode: xcode.version, needs: needs, base: baseName, has: base.metadata.macOS)
         }
@@ -128,10 +128,15 @@ public struct VMImageBuilder: Sendable {
                 try FileManager.default.removeItem(atPath: partial.path + "/" + entry)
             }
             try FileManager.default.createDirectory(atPath: partial.path + "/share", withIntermediateDirectories: true)
-            try await step("check that \(xcodePath) is Apple's and unchanged", limit: .seconds(20 * 60)) {
-                try await XcodeSignature(runner: host.runner).verify(xcodePath)
+            let copy = try await step("copy \(xcodePath) (Xcode \(xcode.version)) aside", limit: .seconds(20 * 60)) {
+                try await XcodeCopy.make(of: xcodePath, original: original, for: partial, host: host)
             }
-            let image = try await provision(base: base, into: partial, xcodePath: xcodePath, xcode: xcode, original: original,
+            defer { copy.remove() }
+            try await step("check that the copy is Apple's and unchanged", limit: .seconds(30 * 60)) {
+                let leftOut = try await XcodeSignature(runner: host.runner).heal(copy: copy.path, of: xcodePath)
+                if !leftOut.isEmpty { progress("  left out, not part of Apple's Xcode: \(leftOut.joined(separator: ", "))") }
+            }
+            let image = try await provision(base: base, into: partial, copy: copy, xcode: xcode,
                 platforms: platforms, diskGB: diskGB, homebrew: homebrew, metalToolchain: metalToolchain, now: now)
             try Task.checkCancellation()
             try FileManager.default.removeItem(atPath: partial.path + "/share")
@@ -146,8 +151,8 @@ public struct VMImageBuilder: Sendable {
     }
 
     private func provision(
-        base: VMImage, into partial: VMImageDirectory, xcodePath: String, xcode: (version: String, build: String),
-        original: XcodeFingerprint?, platforms: [String], diskGB: Int, homebrew: Bool, metalToolchain: Bool, now: Date
+        base: VMImage, into partial: VMImageDirectory, copy: XcodeCopy, xcode: (version: String, build: String),
+        platforms: [String], diskGB: Int, homebrew: Bool, metalToolchain: Bool, now: Date
     ) async throws -> VMImageMetadata {
         try VMVolume.clone(base.directory.disk, to: partial.disk)
         try Self.grow(partial.disk, toGB: diskGB)
@@ -179,7 +184,7 @@ public struct VMImageBuilder: Sendable {
             let address = try await waitForAddress(mac: config.macAddress, stopped: shutDown)
             progress("up at \(address) after \(VMLauncher.seconds(since: started))")
             let metadata = try await provisionGuest(
-                address: address, partial: partial, base: base, xcodePath: xcodePath, xcode: xcode, original: original, platforms: platforms,
+                address: address, partial: partial, base: base, copy: copy, xcode: xcode, platforms: platforms,
                 homebrew: homebrew, metalToolchain: metalToolchain, now: now, floor: guard_)
             progress("shutting down")
             let ssh = keySSH(partial)
@@ -205,8 +210,8 @@ public struct VMImageBuilder: Sendable {
     // MARK: Inside the guest
 
     private func provisionGuest(
-        address: String, partial: VMImageDirectory, base: VMImage, xcodePath: String, xcode: (version: String, build: String),
-        original: XcodeFingerprint?, platforms: [String], homebrew: Bool, metalToolchain: Bool, now: Date, floor: FloorGuard
+        address: String, partial: VMImageDirectory, base: VMImage, copy: XcodeCopy, xcode: (version: String, build: String),
+        platforms: [String], homebrew: Bool, metalToolchain: Bool, now: Date, floor: FloorGuard
     ) async throws -> VMImageMetadata {
         let publicKey = try GuestKeys.publicKey(storage: host.storage)
         // 1. admin: the host's key in, the published password out, password logins off.
@@ -286,12 +291,12 @@ public struct VMImageBuilder: Sendable {
             }
         }
         // 4. This Mac's Xcode, as a tar stream: ditto from a virtio-fs share hit symlink loops in the spike.
-        try await step("copy \(xcodePath) (Xcode \(xcode.version)) into the VM", limit: .seconds(60 * 60)) {
-            do { try await streamXcode(xcodePath, address: address, ssh: ssh) } catch let error where !(error is CancellationError) {
-                // tar fails on files that go away under it: say why.
-                throw XcodeFingerprint(path: xcodePath) == original ? error : VMImageBuildError.xcodeChanged(xcodePath)
-            }
-            guard XcodeFingerprint(path: xcodePath) == original else { throw VMImageBuildError.xcodeChanged(xcodePath) }
+        try await step("copy Xcode \(xcode.version) into the VM", limit: .seconds(60 * 60)) {
+            try await streamXcode(copy.path, address: address, ssh: ssh)
+        }
+        copy.remove()
+        try await step("check the copy in the VM and put it in place", limit: .seconds(30 * 60)) {
+            try await ssh.require("check the copy of Xcode in the VM", user: "admin", host: address, Self.placeScript())
         }
         try floor.check()
         try await step("select Xcode, accept its license and run its first launch", limit: .seconds(30 * 60)) {
@@ -350,21 +355,33 @@ public struct VMImageBuilder: Sendable {
             homebrew: homebrew, metalToolchain: metalToolchain)
     }
 
-    /// What unpacks the bundle in the guest, as root. An Xcode downloaded with a browser carries `com.apple.quarantine`,
-    /// and tar brings it along. In the guest the first `xcodebuild` would then wait for ever in `_dyld_start` for someone
-    /// to answer Gatekeeper, and removing the flag later does not wake it. So the flag goes, and is checked to be gone,
-    /// before the bundle gets its place: nothing can run it earlier. `verify` has checked the bundle on the host. Only
-    /// this attribute goes: others hold signatures.
-    static func installScript(bundle: String, applications: String = "/Applications") -> String {
-        let staging = GuestSSH.quote(applications + "/.hangar-xcode")
-        let xcode = GuestSSH.quote(applications + "/Xcode.app")
+    /// Where the bundle waits in the guest until it is checked.
+    private static func staging(_ applications: String) -> String { applications + "/.hangar-xcode" }
+
+    /// What unpacks the bundle in the guest, as root, into a staging directory where nothing runs it. An Xcode
+    /// downloaded with a browser carries `com.apple.quarantine`, and tar brings it along; it goes, so that macOS has no
+    /// reason to ask anyone. As root, because most files are read-only. Only this attribute: others hold signatures.
+    static func unpackScript(applications: String = "/Applications") -> String {
+        let staging = GuestSSH.quote(staging(applications))
         let quarantined = "sudo -n find \(staging) -xattrname com.apple.quarantine"
         return [
-            "sudo -n rm -rf \(xcode) \(staging)", "sudo -n mkdir -p \(staging)",
+            "sudo -n rm -rf \(GuestSSH.quote(applications + "/Xcode.app")) \(staging)", "sudo -n mkdir -p \(staging)",
             "sudo -n tar -C \(staging) --hfsCompression -xpf -",
             "\(quarantined) -exec xattr -s -d com.apple.quarantine {} +",
             "[ -z \"$(\(quarantined) -print -quit)\" ]",
-            "sudo -n mv \(staging)/\(GuestSSH.quote(bundle)) \(xcode)", "sudo -n rmdir \(staging)",
+        ].joined(separator: " && ")
+    }
+
+    /// Moves the bundle to its place once its whole seal is checked in the guest as well. A guest that has started
+    /// anything of a bundle whose seal is broken is lost: macOS asks a person, the program waits for ever, and mending the
+    /// bundle does not change macOS's mind. So this comes first, and a failure throws the guest away.
+    static func placeScript(applications: String = "/Applications", requirement: String = XcodeSignature.apple) -> String {
+        let staging = staging(applications), bundle = staging + "/Xcode.app"
+        let check = ["codesign"] + XcodeSignature.arguments(requirement: requirement, path: bundle)
+        return [
+            "sudo -n " + check.map(GuestSSH.quote).joined(separator: " "),
+            "sudo -n mv \(GuestSSH.quote(bundle)) \(GuestSSH.quote(applications + "/Xcode.app"))",
+            "sudo -n rmdir \(GuestSSH.quote(staging))",
         ].joined(separator: " && ")
     }
 
@@ -373,7 +390,7 @@ public struct VMImageBuilder: Sendable {
     private func streamXcode(_ path: String, address: String, ssh: GuestSSH) async throws {
         let parent = (path as NSString).deletingLastPathComponent
         let bundle = (path as NSString).lastPathComponent
-        let remote = Self.installScript(bundle: bundle)
+        let remote = Self.unpackScript()
         let sshCommand = (["/usr/bin/ssh"] + ssh.options() + ["admin@\(address)", "--", remote]).map(GuestSSH.quote).joined(separator: " ")
         let script = "/usr/bin/tar -C \(GuestSSH.quote(parent)) -cf - \(GuestSSH.quote(bundle)) | \(sshCommand)"
         let started = ContinuousClock.now

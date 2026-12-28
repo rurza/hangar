@@ -6,6 +6,9 @@ import Synchronization
 public struct VMHost: Sendable {
     public var settings: VMSettings
     public var storage: VMStorage
+    /// The worker's work directory, usually on the volume with `/Applications`: an image build keeps its copy of Xcode
+    /// there. Without one it goes into VM storage.
+    public var workDirectory: String?
     public var engine: any VirtualMachineEngine
     public var runner: any ProcessRunner
     /// This Mac's name: slot MAC addresses and failure reasons.
@@ -18,13 +21,14 @@ public struct VMHost: Sendable {
     public var screenIsLocked: @Sendable () -> Bool
 
     public init(
-        settings: VMSettings, engine: any VirtualMachineEngine = LiveVirtualMachineEngine(),
+        settings: VMSettings, workDirectory: String? = nil, engine: any VirtualMachineEngine = LiveVirtualMachineEngine(),
         runner: any ProcessRunner = LiveProcessRunner(), machineName: String = JobRunner.computerName,
         hostBuild: String = VMHost.currentHostBuild(), leasesFile: String = DHCPLeases.path,
         clock: any Clock<Duration> = ContinuousClock(), screenIsLocked: @escaping @Sendable () -> Bool = ConsoleLock.screenIsLocked
     ) {
         self.settings = settings
         self.storage = VMStorage(root: settings.storage)
+        self.workDirectory = workDirectory
         self.engine = engine
         self.runner = runner
         self.machineName = machineName

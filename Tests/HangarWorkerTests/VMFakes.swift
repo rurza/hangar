@@ -243,7 +243,7 @@ struct VMFixture {
         var settings = settings ?? VMSettings(storage: storage.root, floorGB: 0, jobReserveGB: 0)
         settings.storage = storage.root
         return VMHost(
-            settings: settings, engine: engine, runner: runner, machineName: machineName, hostBuild: "25G83",
+            settings: settings, workDirectory: root + "/work", engine: engine, runner: runner, machineName: machineName, hostBuild: "25G83",
             leasesFile: leases, screenIsLocked: screenIsLocked)
     }
 
@@ -286,6 +286,16 @@ struct VMFixture {
     }
 
     func cleanUp() { try? FileManager.default.removeItem(atPath: root) }
+}
+
+/// Records and answers every command like `scripted`, but copies files for real.
+struct CopyingRunner: ProcessRunner {
+    let scripted: RecordingProcessRunner
+
+    func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome {
+        let outcome = try await scripted.run(command, onLine: onLine)
+        return command.executable == "/bin/cp" ? try await LiveProcessRunner().run(command, onLine: onLine) : outcome
+    }
 }
 
 /// Sleeps until the test lets time run out: `expire` ends every sleep under way, not later ones.
