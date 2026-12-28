@@ -123,6 +123,8 @@ public final class DiskSweeper: Sendable {
                         removed = try workspaces.whileIdle(removal.path) {
                             try SafeRemoval.removeItem(atPath: removal.path, within: removal.root)
                         }
+                    } else if removal.locked {
+                        removed = try Self.removeUnlessLocked(removal)
                     } else {
                         if removal.jobDirectory { try SecretsMaterializer(directory: removal.path + "/secrets").wipe() }
                         try SafeRemoval.removeItem(atPath: removal.path, within: removal.root)
@@ -141,6 +143,17 @@ public final class DiskSweeper: Sendable {
         }
         latest.withLock { $0 = summary.usage }
         return summary
+    }
+
+    /// False when a build has taken the directory since the sweep looked. Renamed first, under the lock, so a build that
+    /// starts meanwhile gets a directory of its own instead of one being deleted.
+    static func removeUnlessLocked(_ removal: SweepRemoval) throws -> Bool {
+        guard let lock = try? VMPartialLock(removal.path) else { return false }
+        defer { lock.release() }
+        let aside = removal.root + "/.removing-" + UUID().uuidString
+        try FileManager.default.moveItem(atPath: removal.path, toPath: aside)
+        try SafeRemoval.removeItem(atPath: aside, within: removal.root)
+        return true
     }
 
     // MARK: Measuring

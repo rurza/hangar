@@ -11,8 +11,13 @@ public struct SweepRemoval: Equatable, Sendable {
     public var workspace: Bool = false
     /// Set for a job directory: its `secrets` are zeroed before it is removed.
     public var jobDirectory: Bool = false
+    /// Set for a directory with a `VMPartialLock`: removed only while the sweep itself holds it.
+    public var locked: Bool = false
 
-    public init(label: String, path: String, root: String, workspace: Bool = false, jobDirectory: Bool = false) {
+    public init(
+        label: String, path: String, root: String, workspace: Bool = false, jobDirectory: Bool = false, locked: Bool = false
+    ) {
+        self.locked = locked
         self.label = label
         self.path = path
         self.root = root
@@ -85,7 +90,7 @@ public enum DiskSweepPlan {
     public static func xcodeCopies(in workDirectory: String, context: SweepContext) -> [SweepRemoval] {
         let copies = standardized(workDirectory) + "/" + XcodeCopy.directoryName
         return entries(copies).filter { VMPartialLock.isAbandoned(copies + "/" + $0, now: context.now) }.map {
-            SweepRemoval(label: "copy of Xcode for \($0)", path: copies + "/" + $0, root: copies)
+            SweepRemoval(label: "copy of Xcode for \($0)", path: copies + "/" + $0, root: copies, locked: true)
         }
     }
 

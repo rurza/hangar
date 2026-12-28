@@ -311,6 +311,21 @@ private struct Disk {
         #expect(usage.totalGB > 0.0009 && usage.totalGB < 0.0011)
     }
 
+    /// An image build may take the leftover between the sweep's look and its removal.
+    @Test func aCopyOfXcodeABuildHasTakenSinceStays() throws {
+        let disk = try Disk()
+        defer { disk.cleanUp() }
+        try disk.file("work/.xcode-copies/xcode-27.2/Xcode.app/Contents/version.plist")
+        try disk.file("work/.xcode-copies/xcode-27.2/\(VMPartialLock.fileName)")
+        let removal = try #require(DiskSweepPlan.xcodeCopies(in: disk.path("work"), context: SweepContext(now: Date())).first)
+        let lock = try VMPartialLock(removal.path)
+        #expect(try !DiskSweeper.removeUnlessLocked(removal))
+        #expect(disk.exists("work/.xcode-copies/xcode-27.2/Xcode.app/Contents/version.plist"))
+        lock.release()
+        #expect(try DiskSweeper.removeUnlessLocked(removal))
+        #expect(DiskSweepPlan.entries(disk.path("work/.xcode-copies")).isEmpty)
+    }
+
     @Test func aLongSweepLineNamesTheFirstFewAndCountsTheRest() {
         var summary = DiskSweeper.Summary()
         summary.removed = (1...4300).map { "temporary hangar-api-\($0)" }
