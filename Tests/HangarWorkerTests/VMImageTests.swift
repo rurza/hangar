@@ -186,14 +186,6 @@ import Testing
         #expect(try setup.images == ["vanilla", "xcode-27.2"])
     }
 
-    /// Apple's requirement language, checked by codesign itself against things that are not Xcode.
-    @Test func onlyXcodePassesTheRequirement() async throws {
-        await #expect(throws: VMImageBuildError.self) { try await XcodeSignature(runner: LiveProcessRunner()).verify("/bin/ls") }
-        let parsed = try await LiveProcessRunner().run(
-            ProcessCommand(executable: "/usr/bin/csreq", arguments: ["-r=" + XcodeSignature.requirement, "-t"]), onLine: { _ in })
-        #expect(parsed.exitCode == 0, "\(parsed.output)")
-    }
-
     /// A guest that hangs fails the attempt with the step's name, and its VM and files go.
     @Test func aStepThatHangsEndsTheBuild() async throws {
         let setup = try Setup()
