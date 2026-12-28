@@ -28,7 +28,7 @@ public enum VMImageBuildError: Error, Equatable, CustomStringConvertible {
         case .beingBuilt(let name): "\(name) is being built right now (the worker builds an image for a new Xcode by itself; see Machines)"
         case .xcodeChanged(let path): "\(path) was replaced while it was copied"
         case .notApplesXcode(let path, let detail): "\(path) is not Apple's Xcode, or was changed after Apple signed it, so it was not put into an image: \(detail)"
-        case .timedOut(let step, let limit): "gave up after \(limit.components.seconds / 60) minutes: the VM did not finish “\(step)”"
+        case .timedOut(let step, let limit): "gave up after \(limit.components.seconds / 60) minutes: “\(step)” did not finish"
         case .macOSTooOld(let xcode, let needs, let base, let has):
             "Xcode \(xcode) needs macOS \(needs), and the base image \(base) has \(has)"
         case .guestDidNotShutDown: "the VM did not shut down within 3 minutes"

@@ -13,9 +13,6 @@ struct XcodeSignature: Sendable {
     static let apple =
         #"(anchor apple and identifier "com.apple.dt.Xcode") or "#
         + #"(anchor apple generic and identifier "com.apple.dt.Xcode" and certificate leaf[field.1.2.840.113635.100.6.1.9])"#
-    /// `codesign` names the added files of one nested bundle at a time, so each needs a round (10 seconds to a minute).
-    static let maxRounds = 40
-
     var runner: any ProcessRunner
     var requirement = Self.apple
 
@@ -24,7 +21,9 @@ struct XcodeSignature: Sendable {
         ["--verify", "--deep", "--strict", "--verbose=1", "-R=" + requirement, path]
     }
 
-    /// Removes from `copy` what its signature does not seal, until the check passes. Returns what went, relative to the
+    /// Removes from `copy` what its signature does not seal, until the check passes. `codesign` names all the added files
+    /// of one nested bundle at a time, so each bundle needs a round (10 seconds to a minute), in which they all go. The
+    /// caller's time limit is the only one: it cancels this. Returns what went, relative to the
     /// bundle. Throws `VMImageBuildError.notApplesXcode`, naming `original`, when the copy cannot pass.
     func heal(copy: String, of original: String) async throws -> [String] {
         // codesign names files by their real path.
@@ -32,7 +31,8 @@ struct XcodeSignature: Sendable {
         // The colour of a Finder tag, which no signature allows on a bundle.
         removexattr(root, "com.apple.FinderInfo", XATTR_NOFOLLOW)
         var leftOut: [String] = []
-        for _ in 0..<Self.maxRounds {
+        while true {
+            try Task.checkCancellation()
             let outcome = try await runner.run(
                 ProcessCommand(
                     executable: "/usr/bin/codesign", arguments: Self.arguments(requirement: requirement, path: root),
@@ -51,7 +51,6 @@ struct XcodeSignature: Sendable {
             }
             leftOut += removed
         }
-        throw VMImageBuildError.notApplesXcode(original, detail: "still not intact without \(leftOut.count) files Apple did not sign")
     }
 
     /// What `codesign --verify --deep --strict --verbose=1` says about the first bundle that is not intact.

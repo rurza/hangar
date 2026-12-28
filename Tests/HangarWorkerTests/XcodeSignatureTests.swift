@@ -149,15 +149,15 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: outside + "/file") && bundle.has("Contents/Resources/sealed.txt"))
     }
 
-    /// A bundle something keeps writing into does not keep the build for ever.
-    @Test func healingGivesUpAfterSoManyRounds() async throws {
+    /// However many bundles hold strays, only the step's time limit ends the healing, and then at once.
+    @Test func theCallersTimeLimitIsTheOnlyOne() async throws {
         let bundle = try await Bundle()
         defer { bundle.cleanUp() }
         let runner = Refilling()
-        await #expect(throws: VMImageBuildError.self) {
-            try await XcodeSignature(runner: runner).heal(copy: bundle.app, of: "/Applications/Xcode.app")
-        }
-        #expect(runner.recorder.commands.count == XcodeSignature.maxRounds)
+        let healing = Task { try await XcodeSignature(runner: runner).heal(copy: bundle.app, of: "/Applications/Xcode.app") }
+        await WorkerLoopTests.eventually { runner.recorder.commands.count > 60 }
+        healing.cancel()
+        await #expect(throws: CancellationError.self) { try await healing.value }
     }
 
     /// Adds a file before every answer.
