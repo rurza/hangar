@@ -47,6 +47,8 @@ public struct JobRunner: Sendable {
     /// A job still running after this is stopped, as a worker stop is, with the timeout as its reason. Nil: none (in
     /// a VM, whose host enforces its own).
     private let jobTimeout: Duration?
+    /// What keeps an installed Xcode from being used, or nil; always nil in a VM, whose image was made with a ready one.
+    let xcodeProblem: XcodeCheck
     let logger = Logger(label: "app.hangar.worker.job")
     /// How much of the pipeline runs here: all of it, or a VM guest's part of an archive (`JobRunner+VM`).
     let mode: Mode
@@ -62,8 +64,10 @@ public struct JobRunner: Sendable {
         keychain: JobKeychain? = nil,
         preparationNote: String? = nil,
         jobTimeout: Duration? = nil,
-        mode: Mode = .standard
+        mode: Mode = .standard,
+        xcodeProblem: @escaping XcodeCheck = { _ in nil }
     ) {
+        self.xcodeProblem = xcodeProblem
         self.jobTimeout = jobTimeout
         self.mode = mode
         self.keychain = keychain
@@ -347,9 +351,7 @@ public struct JobRunner: Sendable {
             }
             log("unlocked the job's keychain (\(keychain.path))")
         }
-        guard let xcode = XcodeVersion.pick(try await locator.installed(), requested: workflow.xcode) else {
-            throw PreparationError.xcodeNotInstalled(workflow.xcode)
-        }
+        let xcode = try await waitForXcode(requested: workflow.xcode, log: log)
         log("using Xcode \(xcode.version) (\(xcode.build)) at \(xcode.path)")
         if let note = XcodeVersion.fallbackNote(requested: assignment.requestedXcode ?? workflow.xcode, used: xcode.version) {
             log("warning: " + note)

@@ -5,7 +5,8 @@ import Foundation
 ///
 /// Lines are fed one at a time as they are logged (already masked); only the best candidate so far and the last line
 /// are kept. Candidates, best first:
-/// 1. a known failure signature, explained (dsymutil's lipo not finding its temporary DWARF files);
+/// 1. a known failure signature, explained (dsymutil's lipo not finding its temporary DWARF files, an Xcode whose
+///    license is not accepted or whose first launch has not run);
 /// 2. a compiler or tool error (`error: …`, `file.swift:1:2: error: …`), the first one;
 /// 3. the command xcodebuild lists under "The following build commands failed:";
 /// 4. a fatal or shell error (`fatal: …`, "No such file or directory", "command not found", …), the first one.
@@ -37,7 +38,9 @@ struct FailureCause: Sendable {
             offer(1, "dSYM generation failed: lipo could not find the temporary DWARF files dsymutil writes to TMPDIR")
             return
         }
-        if Self.isToolError(line) {
+        if let problem = Self.xcodeProblem(line) {
+            offer(1, problem)
+        } else if Self.isToolError(line) {
             offer(2, line)
         } else if Self.isOtherError(line) {
             offer(4, line)
@@ -54,6 +57,19 @@ struct FailureCause: Sendable {
         // `error: lipo:` and the like say nothing on their own.
         if rank == 2, line.hasSuffix(":") { return }
         best = (rank, line)
+    }
+
+    /// "You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license' …", "Agreeing to the
+    /// Xcode and Apple SDKs license requires admin privileges, please run “sudo xcodebuild -license” …", and "A required
+    /// plugin failed to load. … try running 'xcodebuild -runFirstLaunch'."
+    static func xcodeProblem(_ line: String) -> String? {
+        if line.contains("xcodebuild -license") || line.contains("not agreed to the Xcode license") {
+            return "the license of this Mac's Xcode is not accepted: run `sudo xcodebuild -license accept` there, then build again"
+        }
+        if line.contains("-runFirstLaunch"), !line.contains("Succeeded with") {
+            return "this Mac's Xcode needs its first launch: run `sudo xcodebuild -runFirstLaunch` there, then build again"
+        }
+        return nil
     }
 
     /// `error: …`, or `<anything>: error: …` (clang, swiftc, ld, xcodebuild).

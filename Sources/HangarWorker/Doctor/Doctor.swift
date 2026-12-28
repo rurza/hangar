@@ -17,6 +17,8 @@ public struct Doctor: Sendable {
     private let userName: String
     /// Set when VM builds are on: the report's `vm` section.
     private let vm: VMDoctor?
+    /// Says which of this Mac's Xcodes can be used; nil: all count as usable.
+    private let readiness: XcodeReadiness?
     /// The disk sweep's last measurement of Hangar's own files.
     private let diskUsage: @Sendable () -> HangarDiskUsage?
     /// The last simulator runtimes listed and when the list was last attempted, shared by the copies of this Doctor.
@@ -30,10 +32,11 @@ public struct Doctor: Sendable {
         dataDirectory: String = NSHomeDirectory(), clock: any Clock<Duration> = ContinuousClock(),
         signTimeout: Duration = .seconds(10), simulatorTimeout: Duration = .seconds(10),
         simulatorRefresh: TimeInterval = 600, now: @escaping @Sendable () -> Date = Date.init,
-        userName: String = NSUserName(), vm: VMDoctor? = nil,
+        userName: String = NSUserName(), vm: VMDoctor? = nil, readiness: XcodeReadiness? = nil,
         diskUsage: @escaping @Sendable () -> HangarDiskUsage? = { nil }
     ) {
         self.vm = vm
+        self.readiness = readiness
         self.diskUsage = diskUsage
         self.userName = userName
         self.simulatorTimeout = simulatorTimeout
@@ -53,10 +56,11 @@ public struct Doctor: Sendable {
         let identities = vm == nil ? await signingIdentities() : []
         async let canSign = vm == nil ? canSignWithoutPrompt(identities: identities) : false
         async let xcodeAccount = xcodeAccountSignedIn()
+        async let xcodes = xcodes()
         let bytes = Int(await sysctl("hw.memsize")) ?? 0
         return MachineReport(
             macOSVersion: await output("/usr/bin/sw_vers", ["-productVersion"]) ?? "",
-            xcodes: (try? await locator.installed()) ?? [],
+            xcodes: await xcodes,
             chip: await sysctl("machdep.cpu.brand_string"),
             performanceCores: Int(await sysctl("hw.perflevel0.physicalcpu")) ?? 0,
             memoryGB: Int((Double(bytes) / 1_073_741_824).rounded()),
@@ -75,6 +79,11 @@ public struct Doctor: Sendable {
     }
 
     // MARK: Probes
+
+    private func xcodes() async -> [InstalledXcode] {
+        let installed = (try? await locator.installed()) ?? []
+        return await readiness?.checked(installed) ?? installed
+    }
 
     private static let environment = [
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",

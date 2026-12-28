@@ -120,6 +120,7 @@ private final class Shared<Value: Sendable>: Sendable {
         /// Set by `makeJobKeychain()`: the job then signs with its own keychain, as in a VM guest.
         var keychain: JobKeychain?
         var jobTimeout: Duration?
+        var xcodeProblem: JobRunner.XcodeCheck = { _ in nil }
 
         init(xcode: String = "27.2", connection: FakeServerConnection = FakeServerConnection()) throws {
             self.connection = connection
@@ -179,7 +180,7 @@ private final class Shared<Value: Sendable>: Sendable {
                     credentials.update { $0.append(received) }
                     return appStoreConnect
                 },
-                keychain: keychain, jobTimeout: jobTimeout, mode: mode)
+                keychain: keychain, jobTimeout: jobTimeout, mode: mode, xcodeProblem: xcodeProblem)
         }
 
         func run(
@@ -579,6 +580,48 @@ private final class Shared<Value: Sendable>: Sendable {
         #expect(lines.contains("key: [masked]"))
         #expect(lines.contains("token=[masked]"))
         #expect(!lines.contains { $0.contains(Self.pemBody) || $0.contains(Self.githubToken) || $0.contains("PRIVATE KEY") })
+    }
+
+    /// Xcode was updated just before the build: its first launch runs, so the build waits rather than fails.
+    @Test func aBuildWaitsForAnXcodeBeingPrepared() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        let looks = Shared(0)
+        fixture.xcodeProblem = { _ in
+            looks.update { $0 += 1 }
+            return looks.get() < 4 ? XcodeProblem(state: XcodeProblem.preparing, detail: "is being prepared") : nil
+        }
+        let result = await fixture.runTicking(cancelled: { false })
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(fixture.connection.logLines.contains("waiting for Xcode on Studio: Xcode 27.2 is being prepared"))
+    }
+
+    /// The owner may accept the license in those ten minutes; if not, the build says exactly what to run.
+    @Test func aBuildWhoseXcodeNeedsItsLicenseFailsWithTheCommand() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        fixture.xcodeProblem = { _ in
+            XcodeProblem(state: XcodeProblem.license, detail: "needs its license accepted by an administrator", command: "sudo x -license accept")
+        }
+        let result = await fixture.runTicking(cancelled: { false })
+        #expect(result.failureReason
+            == "Xcode 27.2 on Studio needs its license accepted by an administrator: run `sudo x -license accept` there")
+        #expect(!fixture.runner.commands.contains { $0.executable == "/usr/bin/git" })
+    }
+
+    @Test func aCancelEndsTheWaitForXcodeAtOnce() async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        let asked = Shared(false)
+        fixture.xcodeProblem = { _ in
+            asked.update { $0 = true }
+            return XcodeProblem(state: XcodeProblem.installing, detail: "is still being installed")
+        }
+        let started = fixture.clock.now
+        let result = await fixture.runTicking(cancelled: { asked.get() })
+        #expect(result.status == .cancelled)
+        // Not after the thirty seconds between two looks.
+        #expect(started.duration(to: fixture.clock.now) < .seconds(25))
     }
 
     @Test func missingXcodeFailsBeforeCheckout() async throws {

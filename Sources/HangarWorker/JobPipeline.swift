@@ -20,6 +20,7 @@ struct JobCancelled: Error {}
 /// A failure before any git command ran; its description is the job's whole failure reason.
 enum PreparationError: Error, Equatable, CustomStringConvertible {
     case xcodeNotInstalled(String)
+    case xcodeNotReady(version: String, machine: String, problem: String)
     case appStoreConnectKeyMissing
     case noSimulator(platform: String, machine: String)
     case simulatorNotFound(name: String, platform: String, machine: String, available: [String])
@@ -29,6 +30,7 @@ enum PreparationError: Error, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .xcodeNotInstalled(let version): "Xcode \(version) not installed"
+        case .xcodeNotReady(let version, let machine, let problem): "Xcode \(version) on \(machine) \(problem)"
         case .appStoreConnectKeyMissing: "App Store Connect key not configured; set it in Settings"
         case .noSimulator(let platform, let machine):
             "No \(platform) simulator available on \(machine); install one in Xcode › Settings › Components"
@@ -75,6 +77,8 @@ struct JobPipeline {
     private(set) var stopNote: String?
     /// Set when an `xcodebuild` step failed: its exit code, or 1 when it failed without one.
     private(set) var xcodebuildExitCode: Int32?
+    /// The step already reported as running that the next call goes on with (`continues`).
+    private var begun: String?
 
     init(
         jobID: UUID, connection: any ServerConnection, log: JobLog, clock: any Clock<Duration>,
@@ -98,11 +102,12 @@ struct JobPipeline {
 
     /// Runs `body` as step `name` unless its policy says otherwise, and returns its value when it succeeded.
     /// A value for which `skippedIf` holds (a hook that is absent) is reported as `skipped`; otherwise `ending` says
-    /// how the step is reported (a post-action with warnings ends as `warning`).
+    /// how the step is reported (a post-action with warnings ends as `warning`). With `continues`, `body` is only the
+    /// step's beginning: its success is not reported, and the caller runs the rest under the same name.
     @discardableResult
     mutating func step<Value: Sendable>(
         _ name: String, _ policy: StepPolicy = .normal, skippedIf: (Value) -> Bool = { _ in false },
-        ending: (Value) -> Ending = { _ in Ending() },
+        ending: (Value) -> Ending = { _ in Ending() }, continues: Bool = false,
         _ body: @escaping @Sendable () async throws -> Value
     ) async -> Value? {
         if policy != .always, !wasCancelled, failureReason == nil, cancelled() {
@@ -114,9 +119,14 @@ struct JobPipeline {
             await report(name, .skipped)
             return nil
         }
-        await report(name, .running)
+        if begun != name { await report(name, .running) }
+        begun = nil
         do {
             let value = policy == .always ? try await body() : try await watched(body)
+            if continues {
+                begun = name
+                return value
+            }
             if skippedIf(value) {
                 await report(name, .skipped)
             } else {

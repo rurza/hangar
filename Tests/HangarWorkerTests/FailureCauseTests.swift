@@ -31,6 +31,17 @@ import Testing
         ]) == "dSYM generation failed: lipo could not find the temporary DWARF files dsymutil writes to TMPDIR")
     }
 
+    /// Apple's own words after an update, which name a command that needs the owner.
+    @Test(arguments: [
+        ("You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license' from within a Terminal window to review and agree to the Xcode and Apple SDKs license.", "license"),
+        ("Agreeing to the Xcode/iOS license requires admin privileges, please run “sudo xcodebuild -license” and then retry this command.", "license"),
+        ("xcodebuild: error: A required plugin failed to load. Please ensure system content is up-to-date — try running 'xcodebuild -runFirstLaunch'.", "first launch"),
+    ])
+    func anXcodeThatNeedsTheOwnerIsExplained(line: String, what: String) {
+        let cause = Self.cause(["File.swift:1:2: error: first", line])
+        #expect(cause?.contains(what) == true && cause?.contains("run `sudo xcodebuild -") == true, "\(cause ?? "none")")
+    }
+
     @Test func failedBuildCommandIsACandidate() {
         #expect(Self.cause([
             "The following build commands failed:",

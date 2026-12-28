@@ -4,12 +4,49 @@ public struct InstalledXcode: Codable, Equatable, Sendable {
     public var version: String
     public var build: String
     public var path: String
+    /// What keeps this Mac from building or exporting with it; nil when nothing does, and from an older worker.
+    public var problem: XcodeProblem?
 
-    public init(version: String, build: String, path: String) {
+    public init(version: String, build: String, path: String, problem: XcodeProblem? = nil) {
+        self.problem = problem
         self.version = version
         self.build = build
         self.path = path
     }
+}
+
+/// Why an Xcode on a Mac cannot be used right now (`InstalledXcode.problem`). `state` is open, so an older server
+/// passes a newer worker's through.
+public struct XcodeProblem: Codable, Equatable, Sendable, CustomStringConvertible {
+    /// Its bundle is incomplete: it is being copied.
+    public static let installing = "installing"
+    /// The worker runs its first launch.
+    public static let preparing = "preparing"
+    /// Its license is not accepted; only an administrator can.
+    public static let license = "license"
+    /// The first launch the worker tried was not enough.
+    public static let firstLaunch = "firstLaunch"
+    /// `xcodebuild` does not answer: macOS asks on that Mac whether to open it.
+    public static let hangs = "hangs"
+    public static let broken = "broken"
+
+    public var state: String
+    /// Follows "Xcode 27.4 ": "needs its license accepted by an administrator".
+    public var detail: String
+    /// The command that fixes it, for Terminal on that Mac.
+    public var command: String?
+
+    public init(state: String, detail: String, command: String? = nil) {
+        self.state = state
+        self.detail = detail
+        self.command = command
+    }
+
+    /// Goes away by itself: jobs wait for it.
+    public var passes: Bool { state == Self.installing || state == Self.preparing }
+
+    /// `detail` with the command.
+    public var description: String { detail + (command.map { ": run `\($0)` there" } ?? "") }
 }
 
 /// What a worker build can do beyond the original protocol; the scheduler gives a job only to workers that have every
@@ -61,6 +98,9 @@ public struct MachineReport: Codable, Equatable, Sendable {
     /// The unexpired Developer ID Application identities in the worker user's keychain: this Mac signs its Developer ID
     /// exports with them, and Settings › Signing offers to import one. Nil from an older worker: unknown, not none.
     public var developerIDIdentities: [KeychainIdentity]?
+
+    /// The Xcodes this Mac itself can build and export with now.
+    public var readyXcodeVersions: [String] { xcodes.filter { $0.problem == nil }.map(\.version) }
 
     /// The identities of `kind` in the worker user's keychain; nil when its worker does not report them.
     public func identities(_ kind: SigningIdentityKind) -> [KeychainIdentity]? {

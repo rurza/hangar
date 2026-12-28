@@ -208,7 +208,8 @@ extension JobRunner {
             jobID: jobID, connection: connection, log: log, clock: clock, cancelled: cancelled, stopReason: stopReason)
 
         var outputs: [String: String] = [:]
-        do {
+        // Part of the export step, so a cancel ends its wait for Xcode at once.
+        let prepared = await pipeline.step(StepName.export, continues: true) { [self] in
             let prepared = try await prepareHostExport(assignment, layout: layout, log: log.lines(StepName.export))
             if assignment.job.action.platform == .macOS {
                 try ResourceBundleSignatureRemoval.run(
@@ -219,14 +220,16 @@ extension JobRunner {
                     archivePath: layout.archive(scheme: assignment.job.action.scheme), scratchDirectory: layout.temporary,
                     environment: prepared.environment, log: log.lines(StepName.export))
             }
+            return prepared
+        }
+        if let prepared {
             let exported = await export(assignment, prepared: prepared, layout: layout, log: log, pipeline: &pipeline)
             outputs = await notarize(
                 assignment, prepared: prepared, layout: layout, exported: exported, log: log, pipeline: &pipeline)
             outputs.merge(await postActions(
                 assignment, prepared: prepared, layout: layout, exported: exported, log: log, masker: masker, pipeline: &pipeline)
             ) { _, new in new }
-        } catch {
-            await pipeline.step(StepName.export) { () async throws -> Void in throw error }
+        } else {
             if assignment.job.action.notarizes { await pipeline.skip(StepName.notarize) }
             for spec in assignment.workflow.postActions { await pipeline.skip(StepName.postAction(spec.name)) }
         }
@@ -261,17 +264,7 @@ extension JobRunner {
     private func prepareHostExport(
         _ assignment: JobAssignment, layout: WorkspaceLayout, log: @escaping @Sendable (String) -> Void
     ) async throws -> Prepared {
-        let requested = assignment.workflow.xcode
-        var installed = try await locator.installed()
-        // None at all: the App Store is swapping the Mac's only Xcode this moment. The archive is worth the wait.
-        for attempt in 0..<20 where installed.isEmpty {
-            if attempt == 0 { log("waiting for Xcode on \(machineName): it is not there right now, perhaps being updated") }
-            try await clock.sleep(for: .seconds(30))
-            installed = try await locator.installed()
-        }
-        guard let xcode = XcodeVersion.pick(installed, requested: requested) else {
-            throw PreparationError.xcodeNotInstalled(requested)
-        }
+        let xcode = try await waitForXcode(requested: assignment.workflow.xcode, log: log)
         log("exporting on \(machineName) with Xcode \(xcode.version) (\(xcode.build)), outside the VM")
         guard let key = assignment.appStoreConnectKey else { throw PreparationError.appStoreConnectKeyMissing }
         for directory in [layout.temporaryRoot, layout.temporary] {

@@ -26,6 +26,10 @@ public struct VMJobRunner: JobRunning {
     public var slotWait: Duration = .seconds(900)
     /// How often a job whose VM could not start because two VMs already run tries again.
     public var roomRetry: Duration = .seconds(30)
+    /// Asked before a job's stale slot state is saved again: true when that is left for later (the Mac is paused).
+    public var postponeSlotState: @Sendable () -> Bool = { false }
+    /// What keeps an Xcode of this Mac from exporting (`XcodeReadiness`).
+    public var xcodeProblem: JobRunner.XcodeCheck = { _ in nil }
     /// Finds this Mac's Xcode for a handed-off archive's export; nil for the default (`/Applications`).
     var hostLocator: XcodeLocator?
     /// The guest's end of the relay.
@@ -199,7 +203,7 @@ public struct VMJobRunner: JobRunning {
                 hostAssignment, guestLogAbridged: abridged, cancelled: cancelled, stopReason: stopReason)
         }
         try? SafeRemoval.removeItem(atPath: job.path, within: host.storage.jobs)
-        if stale, stopReason() == nil {
+        if stale, stopReason() == nil, !postponeSlotState() {
             logger.info("saving slot \(slot)'s state again", metadata: metadata)
             do { try await launcher.prepareSlot(image: image, slot: slot) } catch {
                 logger.error("could not save slot \(slot)'s state: \(error); the next job cold-boots", metadata: metadata)
@@ -275,7 +279,7 @@ public struct VMJobRunner: JobRunning {
         JobRunner(
             connection: connection, runner: host.runner, locator: hostLocator ?? XcodeLocator(runner: host.runner),
             dataDirectory: job.path + "/host", temporaryRoot: job.path + "/host-tmp", machineName: host.machineName,
-            clock: host.clock, appStoreConnectFactory: appStoreConnectFactory)
+            clock: host.clock, appStoreConnectFactory: appStoreConnectFactory, xcodeProblem: xcodeProblem)
     }
 
     /// Copies the guest's archive, result bundle, TestFlight notes and full log to `layout`. The paths come from the

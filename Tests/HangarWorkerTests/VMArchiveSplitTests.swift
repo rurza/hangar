@@ -186,6 +186,22 @@ final class FetchingRunner: ProcessRunner {
         #expect(result.status == .succeeded, "\(result)")
     }
 
+    /// The archive's wait can take ten minutes; whoever cancels the build does not wait them out.
+    @Test func aCancelEndsTheExportsWaitForXcode() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        let asked = Mutex(false)
+        let asking: @Sendable () -> Bool = { asked.withLock { $0 } }
+        var jobRunner = setup.jobRunner()
+        jobRunner.xcodeProblem = { _ in
+            asked.withLock { $0 = true }
+            return XcodeProblem(state: XcodeProblem.preparing, detail: "is being prepared")
+        }
+        let result = await jobRunner.run(Self.archive(), cancelled: asking, stopReason: { nil })
+        #expect(result.status == .cancelled, "\(result)")
+        #expect(!setup.runner.commands.contains { $0.arguments.contains("-exportArchive") })
+    }
+
     /// Runs `onLongSleep` instead of sleeping for half a minute.
     private struct InstallingClock: Clock {
         var onLongSleep: @Sendable () -> Void

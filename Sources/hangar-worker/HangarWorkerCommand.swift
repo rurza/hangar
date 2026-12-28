@@ -34,6 +34,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
             }
             let runner = LiveProcessRunner()
             let locator = XcodeLocator(runner: runner)
+            let readiness = XcodeReadiness(runner: runner)
             let connection = HTTPServerConnection(baseURL: configuration.serverURL, token: configuration.token)
             let work = configuration.resolvedWorkDirectory
             var loopConfiguration = configuration
@@ -65,10 +66,13 @@ struct HangarWorkerCommand: AsyncParsableCommand {
                 slotPool = pool
                 vmDoctor = doctor
                 loopConfiguration.maxConcurrentJobs = settings.slots
-                jobRunner = VMJobRunner(
+                var vmRunner = VMJobRunner(
                     host: host, connection: connection, serverURL: configuration.serverURL, identity: identity, slots: pool,
                     workerBinary: Bundle.main.executablePath ?? CommandLine.arguments[0],
                     readiness: { [doctor] in doctor.readinessProblem() })
+                vmRunner.postponeSlotState = { keeper.postponeSlotState() }
+                vmRunner.xcodeProblem = { await readiness.problem(with: $0) }
+                jobRunner = vmRunner
                 logger.info("VM builds on", metadata: [
                     "storage": "\(settings.storage)", "slots": "\(settings.slots)",
                     "ready": "\(doctor.readinessProblem() ?? "yes")",
@@ -77,7 +81,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
                 // Local builds: on this Mac, as this user, signing with the login keychain.
                 jobRunner = JobRunner(
                     connection: connection, runner: runner, locator: locator, dataDirectory: work,
-                    jobTimeout: configuration.jobTimeout)
+                    jobTimeout: configuration.jobTimeout, xcodeProblem: { await readiness.problem(with: $0) })
             }
             // Removes what Hangar no longer needs on this Mac, and measures what it uses for the heartbeat.
             let sweeper = DiskSweeper(
@@ -87,7 +91,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
             let loop = WorkerLoop(
                 configuration: loopConfiguration, connection: connection,
                 doctor: HangarWorker.Doctor(
-                    runner: runner, locator: locator, dataDirectory: work, vm: vmDoctor,
+                    runner: runner, locator: locator, dataDirectory: work, vm: vmDoctor, readiness: readiness,
                     diskUsage: { sweeper.usage }),
                 jobRunner: jobRunner, sweeper: sweeper, keychain: LoginKeychainIdentities(),
                 imageKeeper: imageKeeper)
@@ -132,7 +136,8 @@ struct HangarWorkerCommand: AsyncParsableCommand {
                     identity: VMIdentityStore(dataDirectory: configuration!.dataDirectory))
             }
             let doctor = HangarWorker.Doctor(
-                runner: runner, locator: XcodeLocator(runner: runner), vm: vm)
+                runner: runner, locator: XcodeLocator(runner: runner), vm: vm,
+                readiness: XcodeReadiness(runner: runner, runsFirstLaunch: false))
             let encoder = JSONCoding.encoder
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(await doctor.report(runningJobIDs: []))
