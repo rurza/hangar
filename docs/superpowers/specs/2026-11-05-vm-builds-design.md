@@ -16,8 +16,8 @@ VMs, read the worker running as the Mac's owner. The per-job keychain in the gue
 in memory only), and `vm identity from-keychain` is gone. Where the shipped code differs from the text below:
 - `sudo hangar-worker vm setup` does the host setup in one go, including `diskutil enableOwnership` for an
   external volume and the network filter (`vm network install`, see *First slice as built*).
-- The image build is `hangar-worker vm image build`, from the command line only; there is no Machines-page
-  build and no `executor` switch: VM builds are on when the worker's configuration has a `vm` section
+- The first image is built by `vm setup` (`hangar-worker vm image build`); for every later Xcode the worker builds
+  one by itself (*Revised 2026-12-28* under *Decisions*). There is no Machines-page build and no `executor` switch: VM builds are on when the worker's configuration has a `vm` section
   (decision 1 of *First slice as built*), and the owner allows them per machine on the server.
 - Partial images are `images/.partial-<name>`, not `.building-<name>`.
 - The guest's work directory is `/Volumes/workspace/hangar` (the image's workspace volume), else
@@ -558,6 +558,7 @@ tools}]`, where `tools` is what the image's Homebrew has preinstalled.
   is `vm`. On such a machine, `xcode:` matches against `vm.images[].xcode`, and simulator destinations
   against the image's runtimes. `tools:` stops being a host requirement in VM mode: a `ci_post_clone.sh`
   installs what it needs, as on Xcode Cloud.
+- *(Revised 2026-12-28: without a match, the nearest newer version is used; see *Decisions*.)*
 - New ineligibilities: `noVMImage(xcode)` ("no VM image with Xcode 27.2 on this Mac"), `vmSlotsBusy`,
   `noNetworkFilter`.
 - `busy` becomes per slot: a machine with two free slots takes two jobs.
@@ -892,6 +893,30 @@ Xcode (first launch done), and nothing else: no Homebrew, no Metal toolchain and
 on what the image happened to carry. `/opt/homebrew` exists, empty and owned by
 `builder`, so a job's script can unpack Homebrew there without sudo and get bottles. `vm image build --homebrew`
 and `--metal-toolchain` add them ahead of time for a Mac whose owner wants them. This supersedes the Homebrew parts of goal 2 and of the base image pipeline above.
+
+**Revised 2026-12-28: an Xcode update needs nobody.** *(owner's call)* The App Store replaced Xcode 27.2 with 27.3
+on a VM Mac; its only image was 27.2's, and every workflow asking for 27.3 waited until someone ran a command there.
+Two rules now keep an update from stopping builds:
+
+- **The worker keeps the images in step** (`VMImageKeeper`). Every minute it compares the Xcode `vm image build`
+  takes by default with the images. A new one that is complete and unchanged for two minutes gets an image, with the
+  previous image's options, in the running worker. The build holds a VM slot, reserving the next free one when all
+  are busy, since macOS runs two macOS VMs at once; a job that waits for a slot meanwhile waits longer instead of
+  failing, and two VMs too many is a reason to try again on either side. It needs room above the floor, the server's
+  word that the Mac is not paused, and everything else on the checklist. The Xcode is compared again after the copy.
+  A failure is reported in `vm.imageBuild` and retried after 5, 15, 45, then every 120 minutes; the count is on disk
+  before a build starts, so a worker that dies in one does not loop. A stop cancels the build and deletes its partial;
+  a worker update waits for it. Only the default Xcode is looked after: images for others would cost gigabytes and
+  slot time nobody asked for.
+- **A workflow gets the nearest newer Xcode when no usable Mac has its own** (`XcodeVersion.pick`,
+  `Scheduler.ineligibility(of:on:)`), because the sweep removes the old image and the old Xcode does not come back.
+  Never an older one, and the next major only without a newer version in the same one: a rule that stopped at the
+  major would strand every workflow once a year. A Mac that is offline counts for 10 minutes, then no longer. The
+  scheduler, the deploy check, the image a VM job gets, a local build, the export and the sweep use the same function,
+  and the server names the resolved version in the assignment, so an older worker builds too.
+
+Not covered: an Xcode that needs a newer macOS than the base image has (the build fails and says so; it takes a new
+base image), and a changed Xcode license on the host, which only an administrator can accept (exports).
 
 ### Found while building it
 

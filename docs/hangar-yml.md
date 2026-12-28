@@ -9,7 +9,7 @@ version: 1
 workflows:
   testflight:
     project: Legilo.xcodeproj        # or `workspace:`; relative to the repo root
-    xcode: "27.2"                    # prefix match against installed Xcodes
+    xcode: "27.2"                    # prefix match; the nearest newer one when no Mac has it
     team: YL78V8PY6H                 # optional
     tools: [brew]                    # optional; names the worker must report
     start: { manual: { branches: [main, "release/*"] } }   # optional; default: any branch
@@ -33,12 +33,25 @@ workflows:
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `project` / `workspace` | exactly one | Path relative to the repository root. Its directory is where `ci_scripts/` lives. |
-| `xcode` | yes | Quoted string, prefix-matched against installed Xcodes (`"27.2"`; unquoted `27.10` would become 27.1, so numbers are rejected). |
+| `xcode` | yes | Quoted string, prefix-matched against the Macs' Xcodes (`"27.2"`; unquoted `27.10` would become 27.1, so numbers are rejected). When no Mac has it, see [Xcode versions](#xcode-versions). |
 | `team` | no | Apple developer team ID (quote it; numeric values are rejected). |
 | `tools` | no | Tool names the worker must report (for example `brew`). Default: none. |
 | `start` | no | How the workflow starts. Only manual start (Deploy in Hangar, `hangar deploy`, a skill) exists: `start: { manual: { branches: [main, "release/*"] } }` or `branches: any`. Without `start`, any branch. Anything else under `start` is refused with "Only manual start is supported for now". See [Start](#start). |
 | `actions` | yes | One or more archive or test actions. Each becomes one job of the build. |
 | `post-actions` | no | Steps run after each archive action succeeds, in order. Test actions have none. Default: none. |
+
+### Xcode versions
+
+`xcode` names a version or the start of one: `"27.2"` matches 27.2 and 27.2.1, `"27"` any 27.x; the highest match is taken. What a Mac offers is its installed Xcodes, or its images' on a Mac that builds in VMs.
+
+The App Store replaces Xcode in place, so a version can be gone from every Mac one morning. A workflow is not stranded by that:
+
+- While a Mac that can take the job has a matching Xcode, only such Macs do. A busy one is waited for, and so is one that went silent less than 10 minutes ago (it restarts, or updates its worker). One that is offline for longer, paused, or out of disk space with nothing running does not hold the job up.
+- When none has it but a Mac is building a VM image with a matching Xcode, the job waits for that.
+- Otherwise the job gets the **nearest newer** version: 27.3 before 27.10, and 28.0 only when no Mac has a newer 27.x. The next major counts because every Mac gets there in the end, and a build that says so is better than one that never starts.
+- **Never an older one.** With only older versions around, the job waits and its queue note says what is missing.
+
+A build on another version says so: "workflow asks for Xcode 27.2; built with 27.3" in the job's log, the versions on the build page, and a notice in the Deploy sheet beforehand. For a build deployed to one Mac, only that Mac counts. Raise `xcode` when you see it, or name just the major (`"27"`) to follow updates without a notice.
 
 ### Start
 
