@@ -35,8 +35,9 @@ import Testing
         }
 
         /// Of a Mac whose server said that builds are not paused.
-        func readiness() -> XcodeReadiness {
-            let readiness = XcodeReadiness(runner: self, clock: clock, now: { [unowned self] in date.withLock { $0 } })
+        func readiness(licenseHelper: XcodeLicenseHelper.State = .missing) -> XcodeReadiness {
+            let readiness = XcodeReadiness(
+                runner: self, clock: clock, now: { [unowned self] in date.withLock { $0 } }, licenseHelper: { licenseHelper })
             readiness.heard(paused: false)
             return readiness
         }
@@ -103,6 +104,36 @@ import Testing
         mac.change { $0.licensed = false }
         #expect(await Self.look(readiness, xcode) == nil)
         #expect(await Self.look(readiness, try mac.install("27.5"))?.state == XcodeProblem.license)
+    }
+
+    /// The helper gets some minutes for each new Xcode; jobs wait for it, and the owner is asked only when it did not help.
+    @Test func aLicenseTheHelperAcceptsIsTheOwnersOnlyAfterSomeMinutes() async throws {
+        let mac = FakeXcode()
+        defer { try? FileManager.default.removeItem(atPath: mac.root) }
+        let xcode = try mac.install("27.4")
+        let readiness = mac.readiness(licenseHelper: .installed)
+        mac.change { $0.licensed = false }
+        let waiting = try #require(await Self.look(readiness, xcode))
+        #expect(waiting.passes && waiting.blocks && waiting.command == nil && waiting.lastingCommand == nil)
+        mac.pass(299)
+        #expect(await Self.look(readiness, xcode)?.passes == true)
+        mac.pass(1)
+        let stuck = try #require(await Self.look(readiness, xcode))
+        #expect(stuck.state == XcodeProblem.license && stuck.command != nil && stuck.lastingCommand == nil)
+        #expect(await Self.look(readiness, try mac.install("27.5"))?.passes == true)
+        mac.change { $0.licensed = true }
+        #expect(await Self.look(readiness, try mac.install("27.5")) == nil)
+    }
+
+    @Test(arguments: [XcodeLicenseHelper.State.missing, .outdated])
+    func withoutACurrentHelperTheOwnerIsToldHowToInstallIt(_ helper: XcodeLicenseHelper.State) async throws {
+        let mac = FakeXcode()
+        defer { try? FileManager.default.removeItem(atPath: mac.root) }
+        let xcode = try mac.install("27.4")
+        mac.change { $0.licensed = false }
+        let problem = try #require(await Self.look(mac.readiness(licenseHelper: helper), xcode))
+        #expect(problem.state == XcodeProblem.license && problem.command?.hasSuffix("-license accept") == true)
+        #expect(problem.lastingCommand?.hasPrefix("sudo ") == true && problem.lastingCommand?.hasSuffix(" xcode-license install") == true)
     }
 
     /// Neither a question that runs into its limit nor one that never ends says anything about the license.

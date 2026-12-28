@@ -19,6 +19,8 @@ public struct Doctor: Sendable {
     private let vm: VMDoctor?
     /// Knows what is wrong with this Mac's Xcodes; nil: nothing is.
     let readiness: XcodeReadiness?
+    /// Whether root accepts new Xcode licenses here; nil leaves it out of the report.
+    private let licenseHelper: @Sendable () -> XcodeLicenseHelper.State?
     /// The disk sweep's last measurement of Hangar's own files.
     private let diskUsage: @Sendable () -> HangarDiskUsage?
     /// The last simulator runtimes listed and when the list was last attempted, shared by the copies of this Doctor.
@@ -33,10 +35,12 @@ public struct Doctor: Sendable {
         signTimeout: Duration = .seconds(10), simulatorTimeout: Duration = .seconds(10),
         simulatorRefresh: TimeInterval = 600, now: @escaping @Sendable () -> Date = Date.init,
         userName: String = NSUserName(), vm: VMDoctor? = nil, readiness: XcodeReadiness? = nil,
+        licenseHelper: @escaping @Sendable () -> XcodeLicenseHelper.State? = { nil },
         diskUsage: @escaping @Sendable () -> HangarDiskUsage? = { nil }
     ) {
         self.vm = vm
         self.readiness = readiness
+        self.licenseHelper = licenseHelper
         self.diskUsage = diskUsage
         self.userName = userName
         self.simulatorTimeout = simulatorTimeout
@@ -75,7 +79,7 @@ public struct Doctor: Sendable {
             capabilities: WorkerCapability.all,
             runningUser: userName,
             vm: vm?.report(runningJobs: runningJobIDs.count),
-            diskUsage: diskUsage())
+            diskUsage: diskUsage(), xcodeLicenseHelper: licenseHelper()?.rawValue)
     }
 
     // MARK: Probes

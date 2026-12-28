@@ -190,7 +190,8 @@ function xcodeDrift(report, { paused = false, now = new Date() } = {}) {
 
 /**
  * What is wrong with the Mac's own Xcodes (`report.xcodes[].problem`), as notes like `xcodeDrift`'s:
- * `{ title, note, command, progress }`, with the exact command when the owner can fix it. Only some of it keeps jobs
+ * `{ title, note, command, progress, lasting }`, with the exact command when the owner can fix it, and in `lasting`
+ * (`{ note, command }`) the one that has the Mac do it by itself from then on. Only some of it keeps jobs
  * away (`XcodeProblem.blocks`); the rest is a warning.
  */
 function xcodeProblems(report) {
@@ -205,6 +206,9 @@ function xcodeProblems(report) {
       title: `Xcode ${version} ${problem.detail || 'cannot be used'}`,
       note: problem.command ? `${effect} ${run} in Terminal on this Mac; the worker notices by itself:` : effect,
       command: problem.command ?? null, progress,
+      lasting: problem.lastingCommand
+        ? { note: 'Or run this once: Hangar then accepts this and every later Xcode license on this Mac in your name, without asking:', command: problem.lastingCommand }
+        : null,
     };
   });
 }

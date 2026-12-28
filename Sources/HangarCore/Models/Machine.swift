@@ -23,9 +23,10 @@ public struct InstalledXcode: Codable, Equatable, Sendable {
 public struct XcodeProblem: Codable, Equatable, Sendable, CustomStringConvertible {
     /// Its bundle is incomplete: it is being copied.
     public static let installing = "installing"
-    /// The worker runs its first launch, or is about to and lets the running jobs end first.
+    /// The worker runs its first launch, or is about to and lets the running jobs end first; or its new license is being
+    /// accepted on that Mac.
     public static let preparing = "preparing"
-    /// Its license is not accepted; only an administrator can.
+    /// Its license is not accepted, and an administrator has to.
     public static let license = "license"
     /// Its first launch has not run: the worker does it later, or could not. A warning: builds may well work without.
     public static let firstLaunch = "firstLaunch"
@@ -39,8 +40,12 @@ public struct XcodeProblem: Codable, Equatable, Sendable, CustomStringConvertibl
     public var detail: String
     /// The command that fixes it, for Terminal on that Mac.
     public var command: String?
+    /// The command after which the worker's Mac fixes it by itself, now and next time; nil when there is none, when it
+    /// has been run, and from an older worker.
+    public var lastingCommand: String?
 
-    public init(state: String, detail: String, command: String? = nil) {
+    public init(state: String, detail: String, command: String? = nil, lastingCommand: String? = nil) {
+        self.lastingCommand = lastingCommand
         self.state = state
         self.detail = detail
         self.command = command
@@ -100,6 +105,9 @@ public struct MachineReport: Codable, Equatable, Sendable {
     /// What Hangar's own files take on this Mac, clone-aware; nil until the worker's first disk sweep, and from an
     /// older worker.
     public var diskUsage: HangarDiskUsage?
+    /// Whether the Mac accepts new Xcode licenses by itself (`hangar-worker xcode-license`): "installed", "outdated" or
+    /// "missing". Nil from an older worker.
+    public var xcodeLicenseHelper: String?
     /// The unexpired Apple Development identities in the worker user's keychain, which Settings › Signing offers to
     /// import (the certificates' public facts only, never a key). Nil from an older worker.
     public var developmentIdentities: [KeychainIdentity]?
@@ -124,8 +132,10 @@ public struct MachineReport: Codable, Equatable, Sendable {
         canSignWithoutPrompt: Bool, runningJobIDs: [UUID], signingIdentities: [String] = [],
         xcodeAccountSignedIn: Bool? = nil, simulatorRuntimes: [String] = [], capabilities: [String] = [],
         binarySHA256: String? = nil, runningUser: String? = nil, vm: VMReport? = nil, diskUsage: HangarDiskUsage? = nil,
-        developmentIdentities: [KeychainIdentity]? = nil, developerIDIdentities: [KeychainIdentity]? = nil
+        developmentIdentities: [KeychainIdentity]? = nil, developerIDIdentities: [KeychainIdentity]? = nil,
+        xcodeLicenseHelper: String? = nil
     ) {
+        self.xcodeLicenseHelper = xcodeLicenseHelper
         self.developerIDIdentities = developerIDIdentities
         self.developmentIdentities = developmentIdentities
         self.vm = vm
@@ -151,7 +161,7 @@ public struct MachineReport: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case macOSVersion, xcodes, chip, performanceCores, memoryGB, freeDiskGB, onACPower, tools, canSignWithoutPrompt
         case runningJobIDs, signingIdentities, xcodeAccountSignedIn, simulatorRuntimes, capabilities, binarySHA256
-        case runningUser, vm, diskUsage, developmentIdentities, developerIDIdentities
+        case runningUser, vm, diskUsage, developmentIdentities, developerIDIdentities, xcodeLicenseHelper
     }
 
     /// An older worker sends none of the newer fields (`signingIdentities`, `xcodeAccountSignedIn`,
@@ -177,6 +187,7 @@ public struct MachineReport: Codable, Equatable, Sendable {
         runningUser = try container.decodeIfPresent(String.self, forKey: .runningUser)
         vm = try container.decodeIfPresent(VMReport.self, forKey: .vm)
         diskUsage = try container.decodeIfPresent(HangarDiskUsage.self, forKey: .diskUsage)
+        xcodeLicenseHelper = try container.decodeIfPresent(String.self, forKey: .xcodeLicenseHelper)
         developmentIdentities = try container.decodeIfPresent([KeychainIdentity].self, forKey: .developmentIdentities)
         developerIDIdentities = try container.decodeIfPresent([KeychainIdentity].self, forKey: .developerIDIdentities)
     }

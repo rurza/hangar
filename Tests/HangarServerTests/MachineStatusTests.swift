@@ -129,15 +129,15 @@ import Testing
         let notes = try Self.run(#"""
             {"xcodes": [
               {"version": "27.3", "build": "17D10"},
-              {"version": "27.4", "build": "17E1", "problem": {"state": "license", "detail": "needs its license accepted by an administrator", "command": "sudo x -license accept"}},
+              {"version": "27.4", "build": "17E1", "problem": {"state": "license", "detail": "needs its license accepted by an administrator", "command": "sudo x -license accept", "lastingCommand": "sudo hw xcode-license install"}},
               {"version": "27.5", "build": "17F1", "problem": {"state": "preparing", "detail": "is being prepared by the worker (its first launch)"}},
               {"version": "27.6", "build": "17G1", "problem": {"state": "firstLaunch", "detail": "needs its first launch", "command": "sudo x -runFirstLaunch"}}],
              "vm": {"slots": 1}}
-            """#, "xcodeProblems(input).map((p) => `${p.progress} | ${p.title} | ${p.command} | ${/^Builds go on/.test(p.note)}`).join('\\n')")
+            """#, "xcodeProblems(input).map((p) => `${p.progress} | ${p.title} | ${p.command} | ${p.lasting?.command} | ${/^Builds go on/.test(p.note)}`).join('\\n')")
         #expect(notes == """
-            false | Xcode 27.4 needs its license accepted by an administrator | sudo x -license accept | false
-            true | Xcode 27.5 is being prepared by the worker (its first launch) | null | false
-            false | Xcode 27.6 needs its first launch | sudo x -runFirstLaunch | true
+            false | Xcode 27.4 needs its license accepted by an administrator | sudo x -license accept | sudo hw xcode-license install | false
+            true | Xcode 27.5 is being prepared by the worker (its first launch) | null | undefined | false
+            false | Xcode 27.6 needs its first launch | sudo x -runFirstLaunch | undefined | true
             """)
     }
 

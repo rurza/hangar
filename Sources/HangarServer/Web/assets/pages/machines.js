@@ -421,7 +421,8 @@ function driftView(drift) {
     h('div', null,
       h('p', { class: 'signing-title' }, drift.title),
       h('p', { class: 'card-note' }, drift.note),
-      drift.command ? commandBlock(drift.command) : null));
+      drift.command ? commandBlock(drift.command) : null,
+      drift.lasting ? [h('p', { class: 'card-note' }, drift.lasting.note), commandBlock(drift.lasting.command)] : null));
 }
 
 function checkRow(row) {

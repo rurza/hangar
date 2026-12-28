@@ -4,8 +4,8 @@ import Logging
 import Synchronization
 
 /// What is known about this Mac's own Xcodes. After an update a new Xcode may still be copied, need its first launch,
-/// or its license accepted. The worker runs the first launch itself, without sudo; the license needs an administrator,
-/// and Hangar never accepts it on its own.
+/// or its license accepted. The worker runs the first launch itself, without sudo; the license needs root, so it is
+/// accepted by the helper the owner installed for that (`XcodeLicenseHelper`), or else by an administrator.
 ///
 /// Looking must never stop builds: `xcodebuild` is asked in the background, one question at a time, and whoever wants
 /// to know gets what is known at once. A question without an answer means nothing is known, which keeps nobody from
@@ -30,6 +30,8 @@ public final class XcodeReadiness: Sendable {
     /// A license not accepted when last asked, longer ago than this, is not known to be missing.
     static let licenseFreshFor: TimeInterval = 600
     static let holdLimit: TimeInterval = 600
+    /// The license helper looks at least every three minutes; a license still missing after this is not coming from it.
+    static let acceptLimit: TimeInterval = 300
     static let retryAfter: [TimeInterval] = [300, 900, 2700, 7200]
     static let reserveAfter: TimeInterval = 1800
 
@@ -43,6 +45,8 @@ public final class XcodeReadiness: Sendable {
         var since: Date
         var checkedAt: Date?
         var finding: Finding?
+        /// Since when its license is known not to be accepted.
+        var unlicensedSince: Date?
         /// Since when it is known to need its first launch.
         var neededSince: Date?
         var launches = 0
@@ -69,12 +73,15 @@ public final class XcodeReadiness: Sendable {
     private let runner: any ProcessRunner
     private let clock: any Clock<Duration>
     private let now: @Sendable () -> Date
+    private let licenseHelper: @Sendable () -> XcodeLicenseHelper.State
     private let state = Mutex(State())
     private let logger = Logger(label: "app.hangar.worker.xcode")
 
     public init(
-        runner: any ProcessRunner, clock: any Clock<Duration> = ContinuousClock(), now: @escaping @Sendable () -> Date = Date.init
+        runner: any ProcessRunner, clock: any Clock<Duration> = ContinuousClock(), now: @escaping @Sendable () -> Date = Date.init,
+        licenseHelper: @escaping @Sendable () -> XcodeLicenseHelper.State = { .missing }
     ) {
+        self.licenseHelper = licenseHelper
         self.runner = runner
         self.clock = clock
         self.now = now
@@ -207,8 +214,13 @@ public final class XcodeReadiness: Sendable {
             guard let checkedAt = entry?.checkedAt, now.timeIntervalSince(checkedAt) < Self.licenseFreshFor else {
                 return XcodeProblem(state: XcodeProblem.unknown, detail: "has not said lately whether its license is accepted")
             }
+            let helped = licenseHelper() == .installed
+            if helped, let since = entry?.unlicensedSince, now.timeIntervalSince(since) < Self.acceptLimit {
+                return XcodeProblem(state: XcodeProblem.preparing, detail: "has a new license, which is being accepted by Hangar")
+            }
             return XcodeProblem(
-                state: XcodeProblem.license, detail: "needs its license accepted by an administrator", command: tool + " -license accept")
+                state: XcodeProblem.license, detail: "needs its license accepted by an administrator", command: tool + " -license accept",
+                lastingCommand: helped ? nil : WorkerCommandLine.current().asRoot("xcode-license", "install"))
         case .needsFirstLaunch:
             if forNewJobs, reserving(state) == xcode.path {
                 return XcodeProblem(state: XcodeProblem.preparing, detail: "waits for the running builds to end, for its first launch")
@@ -256,6 +268,7 @@ public final class XcodeReadiness: Sendable {
             let changed = entry.finding != finding
             entry.checkedAt = now()
             entry.finding = finding
+            entry.unlicensedSince = finding == .licenseMissing ? entry.unlicensedSince ?? now() : nil
             if finding == .needsFirstLaunch { entry.neededSince = entry.neededSince ?? now() }
             state.entries[xcode.path] = entry
             return changed

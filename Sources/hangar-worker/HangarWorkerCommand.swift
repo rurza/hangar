@@ -34,7 +34,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
             }
             let runner = LiveProcessRunner()
             let locator = XcodeLocator(runner: runner)
-            let readiness = XcodeReadiness(runner: runner)
+            let readiness = XcodeReadiness(runner: runner, licenseHelper: { XcodeLicenseHelper.state() })
             let connection = HTTPServerConnection(baseURL: configuration.serverURL, token: configuration.token)
             let work = configuration.resolvedWorkDirectory
             var loopConfiguration = configuration
@@ -93,6 +93,7 @@ struct HangarWorkerCommand: AsyncParsableCommand {
                 configuration: loopConfiguration, connection: connection,
                 doctor: HangarWorker.Doctor(
                     runner: runner, locator: locator, dataDirectory: work, vm: vmDoctor, readiness: readiness,
+                    licenseHelper: { XcodeLicenseHelper.state() },
                     diskUsage: { sweeper.usage }),
                 jobRunner: jobRunner, sweeper: sweeper, keychain: LoginKeychainIdentities(),
                 imageKeeper: imageKeeper)
@@ -138,10 +139,10 @@ struct HangarWorkerCommand: AsyncParsableCommand {
             }
             // Only looks: a first launch is the worker's loop's to start. Unlike a heartbeat, this waits for the answers.
             let locator = XcodeLocator(runner: runner)
-            let readiness = XcodeReadiness(runner: runner)
+            let readiness = XcodeReadiness(runner: runner, licenseHelper: { XcodeLicenseHelper.state() })
             _ = readiness.checked((try? await locator.installed()) ?? [])
             await readiness.settle()
-            let doctor = HangarWorker.Doctor(runner: runner, locator: locator, vm: vm, readiness: readiness)
+            let doctor = HangarWorker.Doctor(runner: runner, locator: locator, vm: vm, readiness: readiness, licenseHelper: { XcodeLicenseHelper.state() })
             let encoder = JSONCoding.encoder
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(await doctor.report(runningJobIDs: []))
