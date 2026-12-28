@@ -298,7 +298,7 @@ extension HangarServerApp {
     private func resolveXcode(of workflow: inout Workflow, machineID: UUID) throws -> String? {
         guard let report = try machines.find(nameOrID: machineID.uuidString)?.report else { return nil }
         let asked = workflow.xcode
-        guard let used = XcodeVersion.pick(report.vm?.xcodeVersions ?? report.xcodes.map(\.version), requested: asked),
+        guard let used = XcodeVersion.pick(report.vm?.xcodeVersions ?? report.readyXcodeVersions, requested: asked),
             !XcodeVersion.matches(requested: asked, installed: used)
         else { return nil }
         workflow.xcode = used

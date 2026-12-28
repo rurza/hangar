@@ -50,7 +50,7 @@ public actor SchedulerLoop {
     private let wake: AsyncStream<Void>.Continuation
     private var lastTickAt: Date?
     /// Since when the server has been ticking without a gap: a machine silent only since then is not lost yet.
-    private var listeningSince: Date?
+    private(set) var listeningSince: Date?
 
     public init(
         builds: BuildRepository, machines: MachineRepository, events: EventBus, config: SchedulerConfig = .init(),
@@ -154,11 +154,8 @@ public actor SchedulerLoop {
     private func assignQueuedJobs(_ machines: [Machine], now: Date) throws {
         let running = try Self.runningCounts(builds)
         let snapshots = machines.map { machine in
-            var snapshot = Self.snapshot(machine, runningJobs: running[machine.id] ?? 0, now: now)
-            // As for lost machines: the server's own absence is not the machine's silence.
-            let seen = max(machine.lastSeenAt ?? .distantPast, listeningSince ?? .distantPast)
-            snapshot.recentlySeen = machine.report != nil && now.timeIntervalSince(seen) <= config.xcodeGrace
-            return snapshot
+            Self.snapshot(
+                machine, runningJobs: running[machine.id] ?? 0, now: now, grace: config.xcodeGrace, listeningSince: listeningSince)
         }
 
         let queued = try builds.jobs(status: [.queued])
@@ -231,7 +228,8 @@ public actor SchedulerLoop {
             needsXcodeAccount: action.kind == .archive && !teamKey,
             signingProblem: action.kind == .archive ? signingProblem : nil,
             signsOnHost: action.kind == .archive || action.platform == .macOS,
-            developerIDProblem: asksForDeveloperID ? developerIDProblem(workflow.teamID) : nil, teamID: workflow.teamID)
+            developerIDProblem: asksForDeveloperID ? developerIDProblem(workflow.teamID) : nil, teamID: workflow.teamID,
+            exportsArchive: action.kind == .archive)
     }
 
     /// Machine id → its assigned and running jobs, as a tick counts them.
@@ -246,6 +244,18 @@ public actor SchedulerLoop {
     /// Machines without a report are offline for scheduling. A machine that reports `vm` runs every job in a VM and is
     /// judged by it: its ready slots, its images' Xcode versions and simulator runtimes, its VM storage, no Xcode
     /// account (the guest has none) and the server's signing identity, whatever the host has or its keychain can do.
+    ///
+    /// One silent for less than `grace` is `recentlySeen`. `listeningSince`: as for lost machines, the server's own
+    /// absence is not the machine's silence.
+    static func snapshot(
+        _ machine: Machine, runningJobs: Int, now: Date, grace: TimeInterval, listeningSince: Date? = nil
+    ) -> MachineSnapshot {
+        var snapshot = snapshot(machine, runningJobs: runningJobs, now: now)
+        let seen = max(machine.lastSeenAt ?? .distantPast, listeningSince ?? .distantPast)
+        snapshot.recentlySeen = machine.report != nil && now.timeIntervalSince(seen) <= grace
+        return snapshot
+    }
+
     static func snapshot(_ machine: Machine, runningJobs: Int, now: Date) -> MachineSnapshot {
         let freeSlots = max(0, machine.maxConcurrentJobs - runningJobs)
         guard let report = machine.report else {
@@ -270,14 +280,15 @@ public actor SchedulerLoop {
                 simulatorRuntimesByXcode: Dictionary(
                     vm.images.compactMap { image in image.xcode.map { ($0, image.simulatorRuntimes) } },
                     uniquingKeysWith: { first, _ in first }),
-                imageBuild: vm.imageBuild)
+                imageBuild: vm.imageBuild, hostXcodes: report.xcodes, jobMinimumFreeGB: vm.jobMinimumFreeGB,
+                jobReserveGB: vm.jobReserveGB ?? 0)
         }
         return MachineSnapshot(
             id: machine.id, name: machine.name, isOnline: machine.isOnline(now: now), freeSlots: freeSlots,
-            runningJobs: runningJobs, xcodeVersions: report.xcodes.map(\.version), tools: Set(report.tools.keys),
+            runningJobs: runningJobs, xcodeVersions: report.readyXcodeVersions, tools: Set(report.tools.keys),
             freeDiskGB: report.freeDiskGB, performanceCores: report.performanceCores, onACPower: report.onACPower,
             canSign: report.canSignWithoutPrompt, simulatorRuntimes: report.simulatorRuntimes,
             capabilities: Set(report.capabilities), paused: machine.paused,
-            developerIDIdentities: report.developerIDIdentities)
+            developerIDIdentities: report.developerIDIdentities, hostXcodes: report.xcodes)
     }
 }

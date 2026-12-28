@@ -376,6 +376,22 @@ private struct FixedSource: KnownNumberSource {
         #expect(try builds.job(id: jobID)?.machineID == mini.id)
     }
 
+    /// Its worker refuses a job below its own floor and reserve, so the job waits here instead of failing there. A job
+    /// that runs may still take its reserve.
+    @Test(arguments: [(34.0, 0), (35, 1), (49, 1), (50, 2)])
+    func aVMMacsOwnMinimumFreeSpaceCounts(free: Double, assigned: Int) async throws {
+        try report(macBook, vm: VMReport(
+            slots: 2, configuredSlots: 2, freeSlots: 2, storageFreeGB: free, networkFilter: true,
+            images: [VMImageInfo(name: "xcode-27.2", macOS: "26.6.2", xcode: "27.2")], jobMinimumFreeGB: 35, jobReserveGB: 15))
+        _ = try await deploy()
+        _ = try await deploy()
+        try await loop.tick()
+        try await loop.tick()
+        #expect(try builds.jobs(status: [.assigned]).count == assigned)
+        let notes = try builds.jobs(status: [.queued]).compactMap(\.queueNote)
+        if assigned == 0 { #expect(notes.first == "MacBook Pro: only 34 GB free (needs 35 GB)") }
+    }
+
     @Test func aVMMacTakesAJobPerReadySlotAndExplainsWhenItHasNone() async throws {
         let image = VMImageInfo(name: "xcode-27.2", macOS: "26.6.2", xcode: "27.2")
         try report(macBook, vm: VMReport(

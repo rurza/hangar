@@ -5,7 +5,8 @@ import Hummingbird
 /// `GET /apps/{id}/deploy-check`: the scheduler's verdict on a deploy before it is made, so the Deploy sheet never
 /// spends a build number on a build no machine can run, or one bound to fail (`workflowProblems`). Reads the workflow as a deploy does and judges every action
 /// with `Scheduler.ineligibility` against the machines as a tick sees them (online by the server's clock). Busy, low
-/// disk, a paused machine and a VM image being built pass with time: they are warnings, not blockers.
+/// disk, a paused machine, a VM image being built, an Xcode being installed or prepared, and a machine silent for less than
+/// the scheduler's grace pass with time: they are warnings, not blockers.
 extension HangarServerApp {
     func addDeployCheckRoutes(to api: APIGroup) {
         api.get("apps/:id/deploy-check") { request, context in
@@ -38,7 +39,8 @@ extension HangarServerApp {
                 throw DeployError.workflowNotFound(name: name, available: file.workflows.keys.sorted())
             }
             let entries = try variables.resolvedEntries(appID: app.id, workflow: name)
-            var check = try deployCheck(workflow: workflow, pinned: pinned, teamKey: try ascKeys.key(.main)?.isTeamKey ?? false)
+            var check = try deployCheck(workflow: workflow, pinned: pinned, teamKey: try ascKeys.key(.main)?.isTeamKey ?? false,
+                listeningSince: await scheduler.listeningSince)
             let own = try variables.summaries(scope: .app(app.id))
             let links = try variables.links(appID: app.id)
             check.notices += await preflight.notices(
@@ -104,16 +106,24 @@ extension HangarServerApp {
     static func passingReasons(_ reason: Ineligibility) -> Bool {
         switch reason {
         case .busy, .lowDisk, .paused, .preparingVMImage: true
+        case .xcodeNotReady(_, let problem, _): problem.passes
         default: false
         }
     }
 
-    func deployCheck(workflow: Workflow, pinned: Machine?, teamKey: Bool = true) throws -> DeployCheck {
+    func deployCheck(workflow: Workflow, pinned: Machine?, teamKey: Bool = true, listeningSince: Date? = nil) throws -> DeployCheck {
         let now = now()
         let running = try SchedulerLoop.runningCounts(builds)
         let all = try machines.all().sorted { $0.name < $1.name }
         let snapshots = (pinned.map { machine in all.filter { $0.id == machine.id } } ?? all)
-            .map { SchedulerLoop.snapshot($0, runningJobs: running[$0.id] ?? 0, now: now) }
+            .map {
+                SchedulerLoop.snapshot(
+                    $0, runningJobs: running[$0.id] ?? 0, now: now, grace: SchedulerConfig().xcodeGrace, listeningSince: listeningSince)
+            }
+        /// A machine that restarts or updates its worker comes back, and the scheduler holds its Xcode for it meanwhile.
+        func passes(_ reason: Ineligibility, on machine: MachineSnapshot) -> Bool {
+            Self.passingReasons(reason) || (reason == .offline && machine.recentlySeen)
+        }
         var blocking: [DeployCheckAction] = []
         var warnings: [DeployCheckAction] = []
         var problems: [UUID: [String]] = [:]
@@ -135,15 +145,15 @@ extension HangarServerApp {
             let verdicts = Scheduler.ineligibility(of: job, on: snapshots, minFreeDiskGB: configuration.minFreeDiskGB)
             for (machine, found) in zip(snapshots, verdicts) {
                 if found.isEmpty { free = true }
-                if found.allSatisfy(Self.passingReasons) {
+                if found.allSatisfy({ passes($0, on: machine) }) {
                     runnable = true
-                    if let xcode = XcodeVersion.pick(machine.xcodeVersions + (machine.imageBuild.map { $0.isComing ? [$0.xcode] : [] } ?? []), requested: workflow.xcode) {
-                        xcodes.append(xcode)
-                    }
+                    let coming = (machine.imageBuild.map { $0.isComing ? [$0.xcode] : [] } ?? [])
+                        + (machine.vm ? [] : machine.hostXcodes.filter { $0.problem?.passes == true }.map(\.version))
+                    if let xcode = XcodeVersion.pick(machine.xcodeVersions + coming, requested: workflow.xcode) { xcodes.append(xcode) }
                 }
                 if !found.isEmpty { reasons[machine.name] = found.map(\.description) }
                 for reason in found {
-                    if Self.passingReasons(reason) { add(reason.description, to: &waits, machine.id) }
+                    if passes(reason, on: machine) { add(reason.description, to: &waits, machine.id) }
                     else { add(reason.description, to: &problems, machine.id) }
                 }
             }

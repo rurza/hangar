@@ -373,6 +373,53 @@ import Testing
         #expect(!HangarServerApp.passingReasons(.vmImageFailed(xcode: "27.3", error: "no space")))
     }
 
+    static let license = XcodeProblem(state: XcodeProblem.license, detail: "needs its license accepted by an administrator", command: "sudo x")
+    static let preparing = XcodeProblem(state: XcodeProblem.preparing, detail: "is being prepared")
+
+    /// A Mac that builds on itself, with one Xcode, as `SchedulerLoop.snapshot` sees it.
+    func localMac(_ name: String, _ xcode: String, problem: XcodeProblem? = nil) -> MachineSnapshot {
+        SchedulerLoop.snapshot(
+            Machine(
+                id: UUID(), name: name, maxConcurrentJobs: 1, lastSeenAt: Self.start, report: MachineReport(
+                    macOSVersion: "26.6", xcodes: [InstalledXcode(version: xcode, build: "A", path: "/x", problem: problem)],
+                    chip: "M4", performanceCores: 10, memoryGB: 32, freeDiskGB: 300, onACPower: true, tools: [:],
+                    canSignWithoutPrompt: true, runningJobIDs: []),
+                createdAt: Self.start),
+            runningJobs: 0, now: Self.start)
+    }
+
+    /// After an update the job goes to a Mac that can build it, or waits with the command to run; it does not fail.
+    @Test func anXcodeThatCannotBeUsedYetGetsNoJob() throws {
+        func plan(_ machines: MachineSnapshot...) -> (String?, String?) {
+            let queued = job(xcode: "27.4")
+            let plan = Scheduler.plan(jobs: [queued], machines: machines, minFreeDiskGB: 20)
+            let mac = plan.assignments.first.flatMap { assigned in machines.first { $0.id == assigned.machineID }?.name }
+            return (mac, plan.waiting[queued.id].map(Scheduler.queueNote))
+        }
+        #expect(plan(localMac("a", "27.4", problem: Self.license))
+            == (nil, "a: Xcode 27.4 needs its license accepted by an administrator: run `sudo x` there"))
+        #expect(plan(localMac("a", "27.4", problem: Self.license), localMac("b", "27.4")).0 == "b")
+        // What needs the owner does not hold a job up when a newer Xcode is at hand; what is nearly ready does.
+        #expect(plan(localMac("a", "27.4", problem: Self.license), localMac("b", "28.0")).0 == "b")
+        #expect(plan(localMac("a", "27.4", problem: Self.preparing), localMac("b", "28.0")).0 == nil)
+    }
+
+    /// The VM has the Xcode, but the export runs on the Mac: it must not fail there after the whole archive.
+    @Test func aVMMacWhoseOwnXcodeCannotExportTakesOnlyTests() throws {
+        var mini = machine("Mini", freeSlots: 2, xcodeVersions: ["27.4"], simulatorRuntimes: ["iOS 27.4"], vm: true)
+        mini.hostXcodes = [InstalledXcode(version: "27.4", build: "A", path: "/x", problem: Self.license)]
+        var archive = job(xcode: "27.4")
+        archive.exportsArchive = true
+        let test = job(1, xcode: "27.4", simulator: .iOS)
+        let plan = Scheduler.plan(jobs: [archive, test], machines: [mini], minFreeDiskGB: 20)
+        #expect(plan.assignments.map(\.jobID) == [test.id])
+        #expect(plan.waiting[archive.id].map(Scheduler.queueNote)
+            == "Mini: Xcode 27.4, which exports the archive, needs its license accepted by an administrator: run `sudo x` there")
+        // An older worker does not say what its Mac's Xcodes lack.
+        mini.hostXcodes[0].problem = nil
+        #expect(Scheduler.ineligibility(of: archive, on: mini, minFreeDiskGB: 20).isEmpty)
+    }
+
     /// A slot the image build holds, or waits for, is not a job's.
     @Test func slotsTheWorkerHoldsTakeNoJobs() {
         var vm = VMReport(

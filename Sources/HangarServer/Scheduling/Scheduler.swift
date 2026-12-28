@@ -27,12 +27,16 @@ public struct QueuedJob: Sendable {
     public var developerIDProblem: String?
     /// The team the workflow names, which that certificate must be for; nil when it names none.
     public var teamID: String?
+    /// An archive: a VM machine exports it with the Xcode of the Mac itself.
+    public var exportsArchive: Bool
 
     public init(
         id: UUID, buildID: UUID, createdAt: Date, xcode: String, tools: [String], pinnedMachineID: UUID?,
         simulatorPlatform: Platform? = nil, requiredCapabilities: Set<String> = [], needsXcodeAccount: Bool = false,
-        signingProblem: String? = nil, signsOnHost: Bool = true, developerIDProblem: String? = nil, teamID: String? = nil
+        signingProblem: String? = nil, signsOnHost: Bool = true, developerIDProblem: String? = nil, teamID: String? = nil,
+        exportsArchive: Bool = false
     ) {
+        self.exportsArchive = exportsArchive
         self.developerIDProblem = developerIDProblem
         self.teamID = teamID
         self.signsOnHost = signsOnHost
@@ -84,6 +88,13 @@ public struct MachineSnapshot: Sendable {
     public var simulatorRuntimesByXcode: [String: [String]]?
     /// The image a VM machine's worker makes for a new Xcode, or could not make.
     public var imageBuild: VMImageBuildInfo?
+    /// The Xcodes on the Mac itself, with what keeps some from being used: a local Mac builds with them, a VM Mac
+    /// exports its archives with them. `xcodeVersions` of a local Mac leaves out those with a problem.
+    public var hostXcodes: [InstalledXcode]
+    /// The free space its worker asks for before a job (`VMReport.jobMinimumFreeGB`); nil: the server's own minimum.
+    public var jobMinimumFreeGB: Double?
+    /// What every job already running may still take.
+    public var jobReserveGB: Double
 
     public init(
         id: UUID, name: String, isOnline: Bool, freeSlots: Int, runningJobs: Int, xcodeVersions: [String],
@@ -91,8 +102,12 @@ public struct MachineSnapshot: Sendable {
         simulatorRuntimes: [String] = [], capabilities: Set<String> = [], paused: Bool = false,
         vm: Bool = false, vmNotReady: String? = nil, vmOwnIdentity: Bool = false,
         developerIDIdentities: [KeychainIdentity]? = nil, recentlySeen: Bool = false,
-        simulatorRuntimesByXcode: [String: [String]]? = nil, imageBuild: VMImageBuildInfo? = nil
+        simulatorRuntimesByXcode: [String: [String]]? = nil, imageBuild: VMImageBuildInfo? = nil,
+        hostXcodes: [InstalledXcode] = [], jobMinimumFreeGB: Double? = nil, jobReserveGB: Double = 0
     ) {
+        self.hostXcodes = hostXcodes
+        self.jobMinimumFreeGB = jobMinimumFreeGB
+        self.jobReserveGB = jobReserveGB
         self.recentlySeen = recentlySeen
         self.simulatorRuntimesByXcode = simulatorRuntimesByXcode
         self.imageBuild = imageBuild
@@ -131,7 +146,36 @@ public struct MachineSnapshot: Sendable {
                 return .vmImageFailed(xcode: imageBuild.xcode, error: imageBuild.error ?? "unknown error")
             }
         }
-        return vm ? .noVMImage(requested) : .xcodeMissing(requested)
+        if vm { return .noVMImage(requested) }
+        return unusableHostXcode(requested) ?? .xcodeMissing(requested)
+    }
+
+    /// The Mac's own Xcode a job asking for `requested` would get, when that one cannot be used and no other can.
+    private func unusableHostXcode(_ requested: String) -> Ineligibility? {
+        // One that gets ready by itself is waited for before one that needs the owner is complained about.
+        let waiting = hostXcodes.filter { $0.problem?.passes == true }
+        guard let xcode = XcodeVersion.pick(waiting, requested: requested) ?? XcodeVersion.pick(hostXcodes, requested: requested),
+            let problem = xcode.problem
+        else { return nil }
+        return .xcodeNotReady(version: xcode.version, problem: problem, exports: vm)
+    }
+
+    /// Why this VM machine could not export an archive built with `xcode`: that runs on the Mac itself, and would fail
+    /// after the whole archive. A Mac without any Xcode that would do is left to the export, which waits for one.
+    func exportProblem(_ xcode: String) -> Ineligibility? {
+        guard vm, XcodeVersion.pick(hostXcodes.filter { $0.problem == nil }, requested: xcode) == nil else { return nil }
+        return unusableHostXcode(xcode)
+    }
+
+    /// An Xcode that matches is on its way here: an image being built, or the Mac's own being installed or prepared.
+    func isGetting(_ matches: (String) -> Bool) -> Bool {
+        if let imageBuild, imageBuild.isComing, matches(imageBuild.xcode) { return true }
+        return !vm && hostXcodes.contains { $0.problem?.passes == true && matches($0.version) }
+    }
+
+    /// Free space a new job needs here, with `runningJobs` that may still grow beside it.
+    func minimumFreeGB(server: Double) -> Double {
+        jobMinimumFreeGB.map { $0 + jobReserveGB * Double(runningJobs) } ?? server
     }
 
     /// Whether the Mac can sign a Developer ID export of `teamID` (nil: of any team) by itself. One whose worker does
@@ -167,6 +211,9 @@ public enum Ineligibility: Equatable, Sendable, CustomStringConvertible {
     case preparingVMImage(xcode: String, state: String)
     /// A VM machine that could not make the image this job needs, and why.
     case vmImageFailed(xcode: String, error: String)
+    /// The Mac's own Xcode cannot be used: it is being installed, or needs its license accepted. `exports`: a VM Mac,
+    /// which needs it for the archive's export only.
+    case xcodeNotReady(version: String, problem: XcodeProblem, exports: Bool)
     /// A VM archive while the server has no usable signing identity, and why ("… create or import one in Settings ›
     /// Signing").
     case noSigningIdentity(String)
@@ -186,6 +233,8 @@ public enum Ineligibility: Equatable, Sendable, CustomStringConvertible {
             "finishing its VM image with Xcode \(version)"
         case .preparingVMImage(let version, _): "building its VM image with Xcode \(version)"
         case .vmImageFailed(let version, let error): "could not build its VM image with Xcode \(version): \(error)"
+        case .xcodeNotReady(let version, let problem, let exports):
+            "Xcode \(version)\(exports ? ", which exports the archive," : "") \(problem)"
         case .noSigningIdentity(let problem), .noDeveloperID(let problem): problem
         case .xcodeMissing(let version): "Xcode \(version) not installed"
         case .lowDisk(let free, let minimum): "only \(Self.gigabytes(free)) GB free (needs \(Self.gigabytes(minimum)) GB)"
@@ -275,7 +324,8 @@ public enum Scheduler {
     /// because which Xcode a job gets depends on all of them:
     ///
     /// 1. While a usable machine has an Xcode matching the request, only such machines take the job.
-    /// 2. Otherwise, while a usable machine is making a VM image that matches, the job waits for that.
+    /// 2. Otherwise, while a usable machine is making a VM image that matches, or installing or preparing such an Xcode,
+    ///    the job waits for that.
     /// 3. Otherwise the job gets the nearest newer version a usable machine has (`XcodeVersion.pick`): an update
     ///    replaced the one the workflow names, and waiting for it would never end.
     ///
@@ -287,9 +337,7 @@ public enum Scheduler {
         let offers = usable.compactMap { XcodeVersion.pick($0.xcodeVersions, requested: job.xcode) }
         let matches = { XcodeVersion.matches(requested: job.xcode, installed: $0) }
         let accepted: (String) -> Bool
-        if offers.contains(where: matches) || usable.contains(where: { machine in
-            machine.imageBuild.map { $0.isComing && matches($0.xcode) } ?? false
-        }) {
+        if offers.contains(where: matches) || usable.contains(where: { $0.isGetting(matches) }) {
             accepted = matches
         } else if let nearest = XcodeVersion.pick(offers, requested: job.xcode) {
             accepted = { matches($0) || !XcodeVersion.isOlder(nearest, than: $0) }
@@ -307,6 +355,7 @@ public enum Scheduler {
         return ineligibility(of: job, on: machine, minFreeDiskGB: minFreeDiskGB, acceptingXcode: { _ in true }).allSatisfy {
             switch $0 {
             case .busy, .preparingVMImage, .xcodeMissing, .noVMImage, .vmImageFailed: true
+            case .xcodeNotReady(_, let problem, let exports): !exports || problem.passes
             case .lowDisk: machine.runningJobs > 0
             default: false
             }
@@ -338,8 +387,10 @@ public enum Scheduler {
             let missing = machine.missingXcode(job.xcode)
             if !reasons.contains(missing) { reasons.append(missing) }
         }
-        if machine.freeDiskGB < minFreeDiskGB {
-            reasons.append(.lowDisk(freeGB: machine.freeDiskGB, minimumGB: minFreeDiskGB))
+        if job.exportsArchive, let xcode, let problem = machine.exportProblem(xcode) { reasons.append(problem) }
+        let minimum = machine.minimumFreeGB(server: minFreeDiskGB)
+        if machine.freeDiskGB < minimum {
+            reasons.append(.lowDisk(freeGB: machine.freeDiskGB, minimumGB: minimum))
         }
         // In a VM, the job installs its own tools, as on Xcode Cloud.
         if !machine.vm { reasons += job.tools.filter { !machine.tools.contains($0) }.map(Ineligibility.toolMissing) }

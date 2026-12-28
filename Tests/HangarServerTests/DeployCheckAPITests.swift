@@ -83,11 +83,18 @@ private struct DescriptionASC: AppStoreConnectClient {
 
     @Test func anOfflineMachineBlocksByTheServersClock() async throws {
         let fixture = try fixture()
-        _ = try addMachine(fixture, "mini", report: report(), seen: clock.addingTimeInterval(-120))
-        let check = try await check(fixture)
-        #expect(!check.canDeploy)
-        #expect(check.blocking.first?.reasons == ["mini": ["offline"]])
-        #expect(check.machines.map(\.online) == [false])
+        _ = try addMachine(fixture, "mini", report: report(), seen: clock.addingTimeInterval(-660))
+        let gone = try await check(fixture)
+        #expect(!gone.canDeploy)
+        #expect(gone.blocking.first?.reasons == ["mini": ["offline"]])
+        #expect(gone.machines.map(\.online) == [false])
+
+        // One that restarts comes back: the scheduler holds the job for it for ten minutes, so the deploy goes ahead.
+        let restarting = try self.fixture()
+        _ = try addMachine(restarting, "mini", report: report(), seen: clock.addingTimeInterval(-540))
+        let check = try await check(restarting)
+        #expect(check.canDeploy)
+        #expect(check.warnings.first?.reasons == ["mini": ["offline"]])
     }
 
     @Test func aMissingXcodeBlocks() async throws {
@@ -97,6 +104,23 @@ private struct DescriptionASC: AppStoreConnectClient {
         #expect(!check.canDeploy)
         #expect(check.blocking.first?.reasons["mini"] == ["Xcode 27.2 not installed"])
         #expect(check.machines.first?.problems == ["Xcode 27.2 not installed"])
+    }
+
+    /// The license waits for the owner, so the deploy sheet says it; a first launch the worker runs is only a wait.
+    @Test func anXcodeThatNeedsTheOwnerBlocksAndOneBeingPreparedDoesNot() async throws {
+        func check(_ problem: XcodeProblem) async throws -> DeployCheck {
+            let fixture = try fixture()
+            var report = report()
+            report.xcodes[0].problem = problem
+            _ = try addMachine(fixture, "mini", report: report)
+            return try await self.check(fixture)
+        }
+        let license = try await check(XcodeProblem(state: XcodeProblem.license, detail: "needs its license accepted", command: "sudo x"))
+        #expect(!license.canDeploy)
+        #expect(license.blocking.first?.reasons == ["mini": ["Xcode 27.2 needs its license accepted: run `sudo x` there"]])
+        let preparing = try await check(XcodeProblem(state: XcodeProblem.preparing, detail: "is being prepared"))
+        #expect(preparing.canDeploy)
+        #expect(preparing.warnings.first?.reasons == ["mini": ["Xcode 27.2 is being prepared"]])
     }
 
     /// The deploy goes ahead, with word of the Xcode it gets.
