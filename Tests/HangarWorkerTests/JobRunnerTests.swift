@@ -596,6 +596,20 @@ private final class Shared<Value: Sendable>: Sendable {
         #expect(fixture.connection.logLines.contains("waiting for Xcode on Studio: Xcode 27.2 is being prepared"))
     }
 
+    /// A first launch that never ends, and one that never ran: neither keeps a build from trying.
+    @Test(arguments: [XcodeProblem.preparing, XcodeProblem.firstLaunch, XcodeProblem.unknown])
+    func onlyAKnownLicenseProblemKeepsABuildFromStarting(state: String) async throws {
+        var fixture = try Fixture()
+        defer { fixture.removeAll() }
+        fixture.xcodeProblem = { _ in XcodeProblem(state: state, detail: "is not known to be ready", command: "sudo x") }
+        let started = fixture.clock.now
+        let result = await fixture.runTicking(cancelled: { false })
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(fixture.connection.logLines.contains("warning: Xcode 27.2 on Studio is not known to be ready: run `sudo x` there"))
+        let waited = started.duration(to: fixture.clock.now)
+        #expect(state == XcodeProblem.preparing ? waited >= .seconds(600) : waited < .seconds(600))
+    }
+
     /// The owner may accept the license in those ten minutes; if not, the build says exactly what to run.
     @Test func aBuildWhoseXcodeNeedsItsLicenseFailsWithTheCommand() async throws {
         var fixture = try Fixture()

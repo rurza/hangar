@@ -186,7 +186,7 @@ enum Views {
             id: machine.id, name: machine.name, online: machine.isOnline(now: now), paused: machine.paused,
             runningJobs: report?.runningJobIDs.count ?? 0, maxConcurrentJobs: machine.maxConcurrentJobs,
             lastSeenAt: machine.lastSeenAt, macOS: report?.macOSVersion, chip: report?.chip,
-            xcodes: report?.xcodes.map { "\($0.version) (\($0.build))" + ($0.problem.map { " – cannot be used: \($0)" } ?? "") }, freeDiskGB: report?.freeDiskGB,
+            xcodes: report?.xcodes.map { "\($0.version) (\($0.build))" + ($0.problem.map { " – \($0.blocks ? "cannot be used" : "warning"): \($0)" } ?? "") }, freeDiskGB: report?.freeDiskGB,
             simulatorRuntimes: report?.simulatorRuntimes, tools: report.map { $0.tools.keys.sorted() },
             canSignWithoutPrompt: report?.canSignWithoutPrompt, xcodeAccountSignedIn: report?.xcodeAccountSignedIn,
             signingIdentities: report?.signingIdentities, vm: report?.vm)

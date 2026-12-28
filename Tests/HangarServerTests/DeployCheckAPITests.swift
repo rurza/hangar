@@ -121,6 +121,8 @@ private struct DescriptionASC: AppStoreConnectClient {
         let preparing = try await check(XcodeProblem(state: XcodeProblem.preparing, detail: "is being prepared"))
         #expect(preparing.canDeploy)
         #expect(preparing.warnings.first?.reasons == ["mini": ["Xcode 27.2 is being prepared"]])
+        let failed = try await check(XcodeProblem(state: XcodeProblem.firstLaunch, detail: "needs its first launch", command: "sudo x"))
+        #expect(failed.canDeploy && failed.warnings.isEmpty)
     }
 
     /// The deploy goes ahead, with word of the Xcode it gets.

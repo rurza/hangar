@@ -75,7 +75,7 @@ public final class XcodeReadiness: Sendable {
         }
         if entry.launching { return Self.preparing }
         if entry.checkedAt != nil, entry.problem == nil { return nil }
-        if let checkedAt = entry.checkedAt, entry.problem?.state == XcodeProblem.hangs,
+        if let checkedAt = entry.checkedAt, entry.problem?.state == XcodeProblem.unknown,
             date.timeIntervalSince(checkedAt) < Self.hungRetry
         {
             return entry.problem
@@ -97,7 +97,7 @@ public final class XcodeReadiness: Sendable {
         switch await run(xcode, ["-license", "check"]) {
         case nil:
             return XcodeProblem(
-                state: XcodeProblem.hangs, detail: "does not start: macOS probably asks on that Mac whether to open it. Open Xcode there once",
+                state: XcodeProblem.unknown, detail: "does not start: macOS probably asks on that Mac whether to open it. Open Xcode there once",
                 command: "open \(GuestSSH.quote(xcode.path))")
         case let outcome? where outcome.exitCode != 0:
             // 69 (EX_UNAVAILABLE): "User has NOT agreed to license".

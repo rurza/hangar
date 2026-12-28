@@ -121,9 +121,9 @@ import Testing
         let xcode = try mac.install("27.4")
         let readiness = mac.readiness()
         mac.change { $0.hangs = true }
-        #expect(await readiness.problem(with: xcode)?.state == XcodeProblem.hangs)
+        #expect(await readiness.problem(with: xcode)?.state == XcodeProblem.unknown)
         mac.change { $0.hangs = false }
-        #expect(await readiness.problem(with: xcode)?.state == XcodeProblem.hangs)
+        #expect(await readiness.problem(with: xcode)?.state == XcodeProblem.unknown)
         mac.pass(601)
         #expect(await readiness.checked([xcode]) == [xcode])
     }

@@ -404,6 +404,18 @@ import Testing
         #expect(plan(localMac("a", "27.4", problem: Self.preparing), localMac("b", "28.0")).0 == nil)
     }
 
+    /// It is unproven that builds or exports need the first launch, and an unanswered question proves nothing at all.
+    @Test(arguments: [XcodeProblem.firstLaunch, XcodeProblem.unknown, "of a newer worker"])
+    func aWarningAboutAnXcodeKeepsNoJobAway(state: String) {
+        let problem = XcodeProblem(state: state, detail: "may not be ready", command: "sudo x")
+        #expect(Scheduler.ineligibility(of: job(xcode: "27.4"), on: localMac("a", "27.4", problem: problem), minFreeDiskGB: 20).isEmpty)
+        var mini = machine("Mini", freeSlots: 2, xcodeVersions: ["27.4"], vm: true)
+        mini.hostXcodes = [InstalledXcode(version: "27.4", build: "A", path: "/x", problem: problem)]
+        var archive = job(xcode: "27.4")
+        archive.exportsArchive = true
+        #expect(Scheduler.ineligibility(of: archive, on: mini, minFreeDiskGB: 20).isEmpty)
+    }
+
     /// The VM has the Xcode, but the export runs on the Mac: it must not fail there after the whole archive.
     @Test func aVMMacWhoseOwnXcodeCannotExportTakesOnlyTests() throws {
         var mini = machine("Mini", freeSlots: 2, xcodeVersions: ["27.4"], simulatorRuntimes: ["iOS 27.4"], vm: true)

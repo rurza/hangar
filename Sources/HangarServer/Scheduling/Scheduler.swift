@@ -88,8 +88,8 @@ public struct MachineSnapshot: Sendable {
     public var simulatorRuntimesByXcode: [String: [String]]?
     /// The image a VM machine's worker makes for a new Xcode, or could not make.
     public var imageBuild: VMImageBuildInfo?
-    /// The Xcodes on the Mac itself, with what keeps some from being used: a local Mac builds with them, a VM Mac
-    /// exports its archives with them. `xcodeVersions` of a local Mac leaves out those with a problem.
+    /// The Xcodes on the Mac itself, with what is wrong with some: a local Mac builds with them, a VM Mac exports its
+    /// archives with them. `xcodeVersions` of a local Mac leaves out those that are blocked.
     public var hostXcodes: [InstalledXcode]
     /// The free space its worker asks for before a job (`VMReport.jobMinimumFreeGB`); nil: the server's own minimum.
     public var jobMinimumFreeGB: Double?
@@ -154,7 +154,8 @@ public struct MachineSnapshot: Sendable {
     private func unusableHostXcode(_ requested: String) -> Ineligibility? {
         // One that gets ready by itself is waited for before one that needs the owner is complained about.
         let waiting = hostXcodes.filter { $0.problem?.passes == true }
-        guard let xcode = XcodeVersion.pick(waiting, requested: requested) ?? XcodeVersion.pick(hostXcodes, requested: requested),
+        let blocked = hostXcodes.filter(\.isBlocked)
+        guard let xcode = XcodeVersion.pick(waiting, requested: requested) ?? XcodeVersion.pick(blocked, requested: requested),
             let problem = xcode.problem
         else { return nil }
         return .xcodeNotReady(version: xcode.version, problem: problem, exports: vm)
@@ -163,7 +164,7 @@ public struct MachineSnapshot: Sendable {
     /// Why this VM machine could not export an archive built with `xcode`: that runs on the Mac itself, and would fail
     /// after the whole archive. A Mac without any Xcode that would do is left to the export, which waits for one.
     func exportProblem(_ xcode: String) -> Ineligibility? {
-        guard vm, XcodeVersion.pick(hostXcodes.filter { $0.problem == nil }, requested: xcode) == nil else { return nil }
+        guard vm, XcodeVersion.pick(hostXcodes.filter { !$0.isBlocked }, requested: xcode) == nil else { return nil }
         return unusableHostXcode(xcode)
     }
 

@@ -4,7 +4,7 @@ public struct InstalledXcode: Codable, Equatable, Sendable {
     public var version: String
     public var build: String
     public var path: String
-    /// What keeps this Mac from building or exporting with it; nil when nothing does, and from an older worker.
+    /// What is wrong with it on this Mac; nil when nothing is known to be, and from an older worker.
     public var problem: XcodeProblem?
 
     public init(version: String, build: String, path: String, problem: XcodeProblem? = nil) {
@@ -13,21 +13,25 @@ public struct InstalledXcode: Codable, Equatable, Sendable {
         self.build = build
         self.path = path
     }
+
+    /// `problem` keeps jobs from using it (`XcodeProblem.blocks`).
+    public var isBlocked: Bool { problem?.blocks ?? false }
 }
 
-/// Why an Xcode on a Mac cannot be used right now (`InstalledXcode.problem`). `state` is open, so an older server
-/// passes a newer worker's through.
+/// What is wrong with an Xcode on a Mac (`InstalledXcode.problem`). Most of it is only a warning: jobs use the Xcode all
+/// the same unless it `blocks`. `state` is open, so an older server passes a newer worker's through, as a warning.
 public struct XcodeProblem: Codable, Equatable, Sendable, CustomStringConvertible {
     /// Its bundle is incomplete: it is being copied.
     public static let installing = "installing"
-    /// The worker runs its first launch.
+    /// The worker runs its first launch, or is about to and lets the running jobs end first.
     public static let preparing = "preparing"
     /// Its license is not accepted; only an administrator can.
     public static let license = "license"
-    /// The first launch the worker tried was not enough.
+    /// Its first launch has not run: the worker does it later, or could not. A warning: builds may well work without.
     public static let firstLaunch = "firstLaunch"
-    /// `xcodebuild` does not answer: macOS asks on that Mac whether to open it.
-    public static let hangs = "hangs"
+    /// `xcodebuild` gave no answer that says whether it can be used. A warning.
+    public static let unknown = "unknown"
+    /// Its bundle has been incomplete for so long that nobody is copying it any more.
     public static let broken = "broken"
 
     public var state: String
@@ -44,6 +48,10 @@ public struct XcodeProblem: Codable, Equatable, Sendable, CustomStringConvertibl
 
     /// Goes away by itself: jobs wait for it.
     public var passes: Bool { state == Self.installing || state == Self.preparing }
+
+    /// No job may use the Xcode now: it is not all there, its license is known not to be accepted, or its first launch
+    /// is running. Whatever is only suspected keeps nobody from building.
+    public var blocks: Bool { passes || state == Self.license || state == Self.broken }
 
     /// `detail` with the command.
     public var description: String { detail + (command.map { ": run `\($0)` there" } ?? "") }
@@ -99,8 +107,8 @@ public struct MachineReport: Codable, Equatable, Sendable {
     /// exports with them, and Settings › Signing offers to import one. Nil from an older worker: unknown, not none.
     public var developerIDIdentities: [KeychainIdentity]?
 
-    /// The Xcodes this Mac itself can build and export with now.
-    public var readyXcodeVersions: [String] { xcodes.filter { $0.problem == nil }.map(\.version) }
+    /// The Xcodes this Mac itself may build and export with now.
+    public var usableXcodeVersions: [String] { xcodes.filter { !$0.isBlocked }.map(\.version) }
 
     /// The identities of `kind` in the worker user's keychain; nil when its worker does not report them.
     public func identities(_ kind: SigningIdentityKind) -> [KeychainIdentity]? {

@@ -47,7 +47,7 @@ public struct JobRunner: Sendable {
     /// A job still running after this is stopped, as a worker stop is, with the timeout as its reason. Nil: none (in
     /// a VM, whose host enforces its own).
     private let jobTimeout: Duration?
-    /// What keeps an installed Xcode from being used, or nil; always nil in a VM, whose image was made with a ready one.
+    /// What is known to be wrong with an installed Xcode, or nil; always nil in a VM, whose image was made with a ready one.
     let xcodeProblem: XcodeCheck
     let logger = Logger(label: "app.hangar.worker.job")
     /// How much of the pipeline runs here: all of it, or a VM guest's part of an archive (`JobRunner+VM`).

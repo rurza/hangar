@@ -189,18 +189,21 @@ function xcodeDrift(report, { paused = false, now = new Date() } = {}) {
 }
 
 /**
- * The Mac's own Xcodes that cannot be used right now (`report.xcodes[].problem`), as notes like `xcodeDrift`'s:
- * `{ title, note, command, progress }`, with the exact command when only the owner can fix it.
+ * What is wrong with the Mac's own Xcodes (`report.xcodes[].problem`), as notes like `xcodeDrift`'s:
+ * `{ title, note, command, progress }`, with the exact command when the owner can fix it. Only some of it keeps jobs
+ * away (`XcodeProblem.blocks`); the rest is a warning.
  */
 function xcodeProblems(report) {
-  const effect = report?.vm
+  const blocking = report?.vm
     ? 'Archives that this Mac would export with it wait or go to another Mac.'
     : 'Builds that would use it wait or go to another Mac.';
   return (report?.xcodes ?? []).filter((xcode) => xcode.problem).map(({ version, problem }) => {
     const progress = problem.state === 'installing' || problem.state === 'preparing';
+    const effect = progress || problem.state === 'license' || problem.state === 'broken' ? blocking : 'Builds go on with it.';
+    const run = problem.state === 'firstLaunch' ? 'If builds fail with it, run this' : 'Run this';
     return {
       title: `Xcode ${version} ${problem.detail || 'cannot be used'}`,
-      note: problem.command ? `${effect} Run this in Terminal on this Mac; the worker notices by itself:` : effect,
+      note: problem.command ? `${effect} ${run} in Terminal on this Mac; the worker notices by itself:` : effect,
       command: problem.command ?? null, progress,
     };
   });

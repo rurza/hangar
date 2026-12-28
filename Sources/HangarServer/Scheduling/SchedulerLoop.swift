@@ -285,7 +285,7 @@ public actor SchedulerLoop {
         }
         return MachineSnapshot(
             id: machine.id, name: machine.name, isOnline: machine.isOnline(now: now), freeSlots: freeSlots,
-            runningJobs: runningJobs, xcodeVersions: report.readyXcodeVersions, tools: Set(report.tools.keys),
+            runningJobs: runningJobs, xcodeVersions: report.usableXcodeVersions, tools: Set(report.tools.keys),
             freeDiskGB: report.freeDiskGB, performanceCores: report.performanceCores, onACPower: report.onACPower,
             canSign: report.canSignWithoutPrompt, simulatorRuntimes: report.simulatorRuntimes,
             capabilities: Set(report.capabilities), paused: machine.paused,
