@@ -491,11 +491,12 @@ struct ImmediateClock: Clock {
             launcher: launcher, connection: setup.connection, serverURL: URL(string: "http://mini:8787")!,
             identity: setup.identity, slots: setup.pool, workerBinary: "/bin/true", sessions: setup.launcher,
             cancelGrace: .seconds(1))
-        jobRunner.slotWait = .milliseconds(1)
+        // Longer than a busy Mac may hold up one look, shorter than the image build below.
+        jobRunner.slotWait = .milliseconds(500)
         let running = Task { [jobRunner] in
             await jobRunner.run(Self.archive(), cancelled: { false }, stopReason: { nil })
         }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(1500))
         try setup.fixture.addImage("xcode-27.3", xcode: "27.3", build: "17D50")
         try FileManager.default.removeItem(atPath: setup.fixture.storage.image("xcode-27.2").path)
         setup.pool.release(slot)
