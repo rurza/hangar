@@ -28,7 +28,7 @@ To use an external SSD for the VMs, or two VMs at once, install with `HANGAR_VM_
 `sudo <path to hangar-worker> vm setup` does everything VM builds need, in one sudo session. It finds the worker through your own launch agent, the one the install command wrote. It checks the Mac first and stops, changing nothing, when something required is missing: Apple silicon, the virtualization entitlement, macOS against the image, Xcode, free space against the budget (the images still to make, a saved state and a job's growth per slot, and the 20 GB floor). It reports the server and Tailscale too. Then:
 
 1. keeps the Mac awake (`pmset -a sleep 0 disksleep 0`);
-2. accepts the Xcode license;
+2. accepts the Xcode license, and installs the helper that accepts the license of every later Xcode in your name (see [The license helper](#the-license-helper); `--skip-license-helper` leaves it out);
 3. on the Mac's own disk, creates the encrypted volume `HangarVM` for the VMs (see [The VM volume](#the-vm-volume)) with the storage directory `/Volumes/HangarVM/vm` for the worker's user, mode 0700; on an external volume (`--storage`), turns its ownership on (`diskutil enableOwnership`) and creates the storage directory there;
 4. turns VM builds on in the worker's configuration (`vm enable`, as the worker's user) and restarts the worker at once, so it stops taking host builds;
 5. installs the network filter (see [How VM builds work](#how-vm-builds-work));
@@ -49,7 +49,7 @@ The image itself holds only what a job needs: macOS, the Xcode, a standard user 
 
 ## When Xcode is updated
 
-For the VM images, nothing to do; the Mac's own Xcode may want its license accepted (see [below](#the-macs-own-xcode)). The App Store (or you, with a download from Apple) replaces `/Applications/Xcode.app`, and builds go on meanwhile: each VM image has its own copy of Xcode. The worker looks every minute, and once the new Xcode is complete and has not changed for two minutes it builds an image from it by itself, without sudo and without a restart (10 to 20 minutes, longer with simulators), then saves the slots' states. The Mac's card says how far it is.
+For the VM images, nothing to do; the Mac's own Xcode may want its license accepted, which the [license helper](#the-license-helper) does by itself. The App Store (or you, with a download from Apple) replaces `/Applications/Xcode.app`, and builds go on meanwhile: each VM image has its own copy of Xcode. The worker looks every minute, and once the new Xcode is complete and has not changed for two minutes it builds an image from it by itself, without sudo and without a restart (10 to 20 minutes, longer with simulators), then saves the slots' states. The Mac's card says how far it is.
 
 - **What the image holds.** The same as the newest image there: its simulator platforms, its disk size, and Homebrew and the Metal toolchain when that image was built with them. An image from before the worker did this does not say whether it has those two. If yours has, add `"homebrew": true` or `"metalToolchain": true` to its `images/<name>/image.json` in the VM storage, once; later images carry it on.
 - **Which Xcode.** `/Applications/Xcode.app`, or the newest `/Applications/Xcode*.app` when there is none by that name. For another one kept next to it, run `vm setup --xcode <path>`, which the card shows. A new build of the same version (a release candidate, then the final) gets an image of its own, `xcode-27.3-<build>`, and builds use the newer one.
@@ -68,11 +68,27 @@ For the VM images, nothing to do; the Mac's own Xcode may want its license accep
 
 A Mac that builds locally builds with it, and a VM Mac exports its archives with it. After an update it may want its license accepted or its first launch run. The worker checks both on every new Xcode, in the background. What it finds is on the Mac's card, with the exact command:
 
-- **The license** is yours to accept: `sudo /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -license accept`. Hangar never does it on its own. Until then `xcodebuild` refuses everything, so the Mac gets no local build and no archive that would use that Xcode. They go to another Mac, or wait with the reason in the queue note, and start by themselves within two minutes of the fix. Tests on a VM Mac go on.
+- **The license** is accepted by the [license helper](#the-license-helper) within three minutes, once you have installed it. The card says so meanwhile. Without the helper, or when the license is still missing after five minutes, it is yours to accept: `sudo /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -license accept`. Until then `xcodebuild` refuses everything, so the Mac gets no local build and no archive that would use that Xcode. They go to another Mac, or wait with the reason in the queue note, and start by themselves within two minutes of the fix. Tests on a VM Mac go on.
 - **The first launch** the worker runs itself, without sudo, while no build runs on the Mac and builds are not paused there. On a Mac that is never idle it waits half an hour, then lets the running builds end before it takes new ones. Builds that need the Xcode wait while it runs, for ten minutes at most. When it fails, builds go on and the worker tries again after 5, 15, 45, then every 120 minutes. The card shows a warning; run the same command with `-runFirstLaunch` only if builds fail with that Xcode.
 - **No answer from `xcodebuild`** within three minutes is a warning too, and builds go on. macOS may be asking on that Mac whether to open a downloaded Xcode: open it there once.
 
-**What still needs you:** the license, and the other two if builds fail; a newer Hangar (or `vm image import` by hand) when the new Xcode wants a newer macOS than the base image Hangar names; a macOS update on the Mac when even that image is newer than the Mac; and room, when the card says how much is missing.
+**What still needs you:** the license when the license helper is not installed, and the other two if builds fail; a newer Hangar (or `vm image import` by hand) when the new Xcode wants a newer macOS than the base image Hangar names; a macOS update on the Mac when even that image is newer than the Mac; and room, when the card says how much is missing.
+
+### The license helper
+
+Accepting Xcode's license takes root, so after an update with a new license every build that needs the Mac's own Xcode would wait for somebody with a password. The helper does it instead. Install it once on each build Mac, whether it builds in VMs or locally:
+
+```sh
+sudo ~/.local/bin/hangar-worker xcode-license install
+```
+
+**Installing it means you agree, now and in advance, to the [Xcode and Apple SDKs license](https://www.apple.com/legal/sla/) of every Xcode installed on that Mac later.** Hangar accepts each one in your name, without asking. `vm setup` installs it as well unless you pass `--skip-license-helper`. Running the command again is safe: it changes something only when the installed files differ from this worker's. After a worker update that changed the helper, a Mac with a new license shows the command again. `--dry-run` prints the files and commands, `xcode-license status` says whether it is installed and current (`doctor` too, as `xcodeLicenseHelper`), and `sudo … xcode-license uninstall` removes it. Licenses accepted so far stay accepted.
+
+It is a LaunchDaemon, `app.hangar.xcode-license`, that runs a root-owned script when it is loaded, when something in `/Applications` changes, and every three minutes. The script looks at every `/Applications/Xcode*.app` and at the Xcode chosen with `xcode-select`. Those belong to an ordinary user, so it runs nothing from them, not even `xcodebuild`, and nothing else a user can change, such as `hangar-worker`. It only reads the license's number and type and the Xcode's version, ignores anything that does not look exactly as it should, and records them in `/Library/Preferences/com.apple.dt.Xcode.plist` as `xcodebuild -license accept` does. Somebody who tampers with an Xcode gains no more than a license recorded as accepted. Each acceptance is one line in the system log:
+
+```sh
+log show --last 7d --predicate 'process == "logger" AND eventMessage CONTAINS "license"'
+```
 
 ## How VM builds work
 
@@ -131,6 +147,7 @@ A local Mac runs the repository's scripts on the Mac itself, as the owner, uses 
    sudo xcodebuild -license accept
    xcodebuild -downloadPlatform iOS
    ```
+   To have the licenses of later Xcodes accepted in your name, install the [license helper](#the-license-helper) once the worker is there.
    The install command runs `sudo xcodebuild -runFirstLaunch` when it is still needed.
 3. **Install Homebrew**, then:
    ```sh
