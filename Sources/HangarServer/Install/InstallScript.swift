@@ -53,16 +53,20 @@ enum InstallScript {
         #          builds paused, and the script then runs `sudo hangar-worker vm setup`, which sets up VM builds in
         #          about 15 minutes; it resumes nothing itself: resume builds on the Mac's card once it says VM builds
         #          are ready. Setting them up needs an administrator.
-        #   local  directly on this Mac, as you, signing with your login keychain: a build can read your files.
+        #   local  directly on this Mac, as you, signing with your login keychain: a build can read your files. The
+        #          script then runs `sudo hangar-worker xcode-license install`, which lets Hangar accept the license of
+        #          every later Xcode in your name (`vm setup` does that too).
         # An Intel Mac builds locally.
         #
         # Run it again to update: when this Mac is already enrolled with this server (`hangar-worker check`), it
-        # replaces the binary and restarts the agent without asking for a code.
+        # replaces the binary and restarts the agent without asking for a code or a password.
         #
         # Settings, all optional, as environment variables (put them after the pipe: ... | HANGAR_MAX_JOBS=2 sh):
         #   HANGAR_VM             1 builds in VMs, 0 builds locally (enrolled with builds on, no VM setup); asked when
         #                         unset, and VMs without a terminal to ask on
         #   HANGAR_VM_SETUP       1 runs `vm setup` without asking, 0 skips it (it prints the command); asked when unset
+        #   HANGAR_LICENSE_HELPER 0 leaves out the helper that accepts later Xcode licenses, also from `vm setup` (it
+        #                         prints the command); installed when unset or 1
         #   HANGAR_PAIRING_CODE   the pairing code; asked for on the terminal when unset
         #   HANGAR_MACHINE_NAME   how this Mac appears in Hangar (default: its local host name)
         #   HANGAR_BIN_DIR        where hangar-worker goes (default: ~/.local/bin; must be writable by you)
@@ -290,7 +294,7 @@ enum InstallScript {
                 printf '\nHow should %s build?\n' "$name"
                 printf '  1) In a fresh macOS VM per build (recommended): a build cannot see this Mac or your files.\n'
                 printf '     Set up next with sudo, in about 15 minutes (a 26 GB download).\n'
-                printf '  2) Directly on this Mac, as %s: nothing more to set up, but a build can read your files.\n' "$me"
+                printf '  2) Directly on this Mac, as %s: builds start at once, but a build can read your files.\n' "$me"
                 printf 'Choose 1 or 2 [1]: '
             } >/dev/tty
             IFS= read -r answer </dev/tty || answer=none
@@ -334,7 +338,7 @@ enum InstallScript {
                 if DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -license check >/dev/null 2>&1; then
                     check_line ✓ "Xcode license" accepted
                 else
-                    check_line ! "Xcode license" "not accepted yet (VM setup accepts it)"
+                    check_line ! "Xcode license" "not accepted yet (VM setup and hangar-worker xcode-license install both accept it)"
                 fi
             else
                 check_line ✗ Xcode "not in /Applications: install it from the App Store and open it once; the worker cannot build without it"
@@ -368,7 +372,9 @@ enum InstallScript {
         # offer_vm_setup <installed hangar-worker>
         offer_vm_setup() {
             [ "$enrolled_now" = 1 ] && vm_planned || return 0
-            command="sudo $1 vm setup"
+            license_flag=''
+            [ "${HANGAR_LICENSE_HELPER:-}" != 0 ] || license_flag=--skip-license-helper
+            command="sudo $1 vm setup${license_flag:+ $license_flag}"
             if [ "${HANGAR_NO_LAUNCHD:-}" = 1 ] || ! is_admin; then
                 say "Next, an administrator sets up VM builds on this Mac (builds stay paused until then): $command"
                 return 0
@@ -389,10 +395,42 @@ enum InstallScript {
                 *)
                     say "Builds stay paused on $name until VM builds are set up. When you are ready, run: $command"
                     say "To build directly on this Mac instead, resume builds on its card in Hangar."
+                    license_helper_ready "$1" || say "Then also let Hangar accept the license of later Xcodes, so that an update does not stop builds: sudo $1 xcode-license install"
                     return 0
                     ;;
             esac
-            sudo "$1" vm setup </dev/tty || die "VM setup did not finish. Run it again to pick up where it stopped: $command"
+            sudo "$1" vm setup $license_flag </dev/tty || die "VM setup did not finish. Run it again to pick up where it stopped: $command"
+            [ -z "$license_flag" ] || say_license_command "$1"
+        }
+
+        # Whether the helper that accepts later Xcode licenses is installed and current. Needs no sudo.
+        # license_helper_ready <installed hangar-worker>
+        license_helper_ready() { "$1" xcode-license status >/dev/null 2>&1; }
+
+        # say_license_command <installed hangar-worker>
+        say_license_command() {
+            say "To let Hangar accept the license of later Xcodes on this Mac, an administrator runs: sudo $1 xcode-license install"
+        }
+
+        # Installs the license helper on a new Mac that builds locally, in the same Terminal; `vm setup` does it on a VM
+        # Mac. Without a terminal, an administrator or the owner's wish, and on an update, it only prints the command:
+        # an update never asks for a password. The Mac works without the helper, so nothing here fails the install.
+        # offer_license_helper <installed hangar-worker>
+        offer_license_helper() {
+            [ "$enrolled_now" != 1 ] || ! vm_planned || return 0
+            ! license_helper_ready "$1" || return 0
+            if [ "$enrolled_now" != 1 ] || [ "${HANGAR_LICENSE_HELPER:-}" = 0 ] || [ "${HANGAR_NO_LAUNCHD:-}" = 1 ] \
+                || ! is_admin || ! (: </dev/tty) 2>/dev/null; then
+                say_license_command "$1"
+                return 0
+            fi
+            say "One more step, which needs your password: a helper that accepts the license of each new Xcode, so that an"
+            say "update does not stop this Mac's builds. Control-C at the password leaves it out."
+            # Control-C there also reaches this script, which goes on to the warning.
+            trap : INT
+            sudo "$1" xcode-license install </dev/tty \
+                || warn "The license helper was not installed; $name builds without it. To install it later, run: sudo $1 xcode-license install"
+            trap 'exit 130' INT
         }
 
         main() {
@@ -466,7 +504,7 @@ enum InstallScript {
             finish "$name" "Done — $name should appear in Hangar within a few seconds."
         }
 
-        # The last steps of both an install and an update: the launchd agent and a health check.
+        # The last steps of both an install and an update: the launchd agent, a health check and what needs sudo.
         # finish <name> <closing line>
         finish() {
             case ":$PATH:" in
@@ -477,12 +515,14 @@ enum InstallScript {
                 say "HANGAR_NO_LAUNCHD=1: the launchd agent was neither written nor loaded, and the doctor was skipped."
                 say "$2"
                 say "Run the worker by hand with: $worker run${config:+ --config $config}"
+                offer_license_helper "$worker"
                 return 0
             fi
             install_agent
             summary
             say "$2"
             offer_vm_setup "$worker"
+            offer_license_helper "$worker"
         }
 
         # Nothing runs until the whole script has arrived: a cut-off download only defines functions.

@@ -164,11 +164,16 @@ public struct LocalWorkerInstall: Codable, Equatable, Sendable {
     /// Set when the Mac was enrolled for VM builds (Apple silicon) and so with its builds paused: the command that
     /// sets them up, which needs sudo in Terminal (`sudo …/hangar-worker vm setup`).
     public var vmSetupCommand: String?
+    /// Set when the Mac was enrolled to build locally: the command that lets Hangar accept later Xcode licenses there,
+    /// which needs sudo in Terminal (`sudo …/hangar-worker xcode-license install`). `vm setup` does it for a VM Mac.
+    public var licenseHelperCommand: String?
 
     public init(
-        state: State, lines: [String] = [], machine: Machine? = nil, message: String? = nil, vmSetupCommand: String? = nil
+        state: State, lines: [String] = [], machine: Machine? = nil, message: String? = nil, vmSetupCommand: String? = nil,
+        licenseHelperCommand: String? = nil
     ) {
         self.vmSetupCommand = vmSetupCommand
+        self.licenseHelperCommand = licenseHelperCommand
         self.state = state
         self.lines = lines
         self.machine = machine

@@ -15,13 +15,13 @@ What VM builds need: Apple silicon, macOS at least as new as the VM image (26.6.
    ```sh
    curl -fsSL http://<tailnet-host>:8787/install | sh
    ```
-   The script first checks the Mac (Apple silicon, macOS, Xcode and its license, free space, Tailscale, the server) and prints a ✓/✗ list. It installs the worker into `~/.local/bin` and asks **How should <Mac> build?**: **1** in a fresh macOS VM per build (the default), **2** directly on this Mac, as you. For VM builds it enrolls the Mac **with its builds paused**, so it never builds on the host, starts the worker and runs `sudo ~/.local/bin/hangar-worker vm setup` in the same Terminal, which takes about 15 minutes (most of it a 26 GB download). For local builds it enrolls the Mac with builds on, and that is all.
+   The script first checks the Mac (Apple silicon, macOS, Xcode and its license, free space, Tailscale, the server) and prints a ✓/✗ list. It installs the worker into `~/.local/bin` and asks **How should <Mac> build?**: **1** in a fresh macOS VM per build (the default), **2** directly on this Mac, as you. For VM builds it enrolls the Mac **with its builds paused**, so it never builds on the host, starts the worker and runs `sudo ~/.local/bin/hangar-worker vm setup` in the same Terminal, which takes about 15 minutes (most of it a 26 GB download). For local builds it enrolls the Mac with builds on and runs `sudo ~/.local/bin/hangar-worker xcode-license install`, which installs the [license helper](#the-license-helper). Press Control-C at the password to leave that out.
 4. **Watch the Mac's card on the Machines page.** It says **Not Taking Builds** (or **Builds Paused**) and lists what VM builds still need, with the command to run. When it shows its VM slot and Xcode image, click **Resume Builds**.
 5. **Signing, once per server.** VM archives sign with Hangar's own Apple Development certificate: create it once in **Settings › Signing**, or take one you already have from a keychain. Settings › Signing lists the Apple Development certificates in the keychains of every Mac in Hangar (each worker reports them, never a key) and of the server's Mac; pick one and click Allow when macOS asks on the Mac that has it. Or run `hangar signing import --keychain` in Terminal on that Mac. The card says whether there is one. To share Mac apps outside the App Store, import your Developer ID certificate there in the same way (`hangar signing developer-id import --keychain`): a new Mac then needs no copy of it.
 
 To use an external SSD for the VMs, or two VMs at once, install with `HANGAR_VM_SETUP=0` after the pipe and run the setup yourself, e.g. `sudo ~/.local/bin/hangar-worker vm setup --storage /Volumes/<SSD>/hangar-vm --slots 2`. The card always shows the right path.
 
-**Use This Mac for Builds** on the setup page does the same for the Mac the server runs on, for the server's own user, without Terminal. On Apple silicon the page asks the build question itself, with a suggestion from the disk (local builds under 300 GB of disk or 100 GB free). VM builds enroll the Mac paused, and the page shows the `sudo … vm setup` command to run in Terminal (the server never runs sudo); local builds enroll it with builds on, building as the server's user, where a build can also read the server's data.
+**Use This Mac for Builds** on the setup page does the same for the Mac the server runs on, for the server's own user, without Terminal. On Apple silicon the page asks the build question itself, with a suggestion from the disk (local builds under 300 GB of disk or 100 GB free). VM builds enroll the Mac paused, and the page shows the `sudo … vm setup` command to run in Terminal (the server never runs sudo); local builds enroll it with builds on, building as the server's user, where a build can also read the server's data, and the page shows the `sudo … xcode-license install` command for the [license helper](#the-license-helper).
 
 ## `vm setup`
 
@@ -76,7 +76,7 @@ A Mac that builds locally builds with it, and a VM Mac exports its archives with
 
 ### The license helper
 
-Accepting Xcode's license takes root, so after an update with a new license every build that needs the Mac's own Xcode would wait for somebody with a password. The helper does it instead. Install it once on each build Mac, whether it builds in VMs or locally:
+Accepting Xcode's license takes root, so after an update with a new license every build that needs the Mac's own Xcode would wait for somebody with a password. The helper does it instead. The [install command](#the-install-command) sets it up on every new Mac: `vm setup` on one that builds in VMs, the script itself on one that builds locally. `HANGAR_LICENSE_HELPER=0` leaves it out of both. An update installs nothing with sudo; when the helper is missing or out of date, it prints the command. To install it yourself, once per Mac:
 
 ```sh
 sudo ~/.local/bin/hangar-worker xcode-license install
@@ -147,7 +147,7 @@ A local Mac runs the repository's scripts on the Mac itself, as the owner, uses 
    sudo xcodebuild -license accept
    xcodebuild -downloadPlatform iOS
    ```
-   To have the licenses of later Xcodes accepted in your name, install the [license helper](#the-license-helper) once the worker is there.
+   The licenses of later Xcodes are accepted in your name by the [license helper](#the-license-helper), which the install command sets up.
    The install command runs `sudo xcodebuild -runFirstLaunch` when it is still needed.
 3. **Install Homebrew**, then:
    ```sh
@@ -164,7 +164,7 @@ A Mac that builds without VMs needs this Apple Development identity for Develope
 
 ## The install command
 
-The script checks the downloaded `hangar-worker` against the SHA-256 the server wrote into it and stops with "SHA-256 mismatch" if they differ. It downloads it into `~/.local/bin` (no `sudo`), enrolls the Mac with the code, which gives it its machine token, runs `hangar-worker setup` (the configuration goes to `~/Library/Application Support/Hangar/worker/config.json` with mode 0600), writes `~/Library/LaunchAgents/app.hangar.worker.plist`, loads it with `launchctl bootstrap gui/$(id -u)` and runs the doctor. The token travels from the server's answer to `hangar-worker setup` in the environment: it is never in a command line, on screen or in a log. The sheet shows the Mac as connected once its worker sends its first heartbeat.
+The script checks the downloaded `hangar-worker` against the SHA-256 the server wrote into it and stops with "SHA-256 mismatch" if they differ. It downloads it into `~/.local/bin` (no `sudo`), enrolls the Mac with the code, which gives it its machine token, runs `hangar-worker setup` (the configuration goes to `~/Library/Application Support/Hangar/worker/config.json` with mode 0600), writes `~/Library/LaunchAgents/app.hangar.worker.plist`, loads it with `launchctl bootstrap gui/$(id -u)` and runs the doctor. The one thing it does with `sudo` comes last, on a new Mac only: `vm setup`, or the license helper on a Mac that builds locally. The token travels from the server's answer to `hangar-worker setup` in the environment: it is never in a command line, on screen or in a log. The sheet shows the Mac as connected once its worker sends its first heartbeat.
 
 Use the server's own address and port, `http://<tailnet-host>:8787` (the one the server listens on), not an HTTPS name from `tailscale serve` or another proxy: the script downloads the worker and enrolls through the address it was fetched from, always over plain `http://`, and the worker keeps that address in its configuration.
 
@@ -178,6 +178,7 @@ Options go in the environment of `sh`, after the pipe, e.g. `curl -fsSL http://<
 | `HANGAR_PAIRING_CODE` | asked for on the terminal | For unattended installs |
 | `HANGAR_VM` | asked on Apple silicon; `1` without a terminal | `1` builds in VMs, `0` builds locally (enrolled with builds on, no VM setup) |
 | `HANGAR_VM_SETUP` | asked (yes when VM builds were picked at the question) | `1` runs `vm setup` after a new install without asking, `0` skips it and prints the command |
+| `HANGAR_LICENSE_HELPER` | `1` | `0` leaves out the [license helper](#the-license-helper), on a VM Mac too (`vm setup --skip-license-helper`), and prints the command. Without a terminal or an administrator, a Mac that builds locally only gets the command printed |
 | `HANGAR_BIN_DIR` | `~/.local/bin` | Must be writable by you; the plist points at the binary there, so the idle self-update can replace it |
 | `HANGAR_MAX_JOBS` | `1` | Builds this Mac runs at once |
 | `HANGAR_WORKER_CONFIG` | `hangar-worker`'s default | Another configuration file; the agent is then started with `--config` |
@@ -185,7 +186,7 @@ Options go in the environment of `sh`, after the pipe, e.g. `curl -fsSL http://<
 
 The server must have `hangar-worker` next to `hangar-server` (install-server.sh puts it there); otherwise the sheet says so and the script stops with "the server has no hangar-worker to hand out". The command needs the server's tailnet address: if you opened Hangar on `localhost`, replace that in the command.
 
-**To update, run the command again** (the worker also updates itself when idle, never during a build). The script installs the new binary and runs `hangar-worker check`, which asks the server whether this Mac's token is still valid. If it is (and the configuration points at the same server), it skips the code and the build-mode question, restarts the agent (a build in flight is cancelled with the reason, see [Where builds happen](#where-builds-happen)), runs the doctor and prints "Updated <name>". If the machine was removed in Hangar, it asks for a new code and enrolls the Mac again. If the server cannot be reached, it stops without enrolling anything. A configuration for a different server is replaced after a warning.
+**To update, run the command again** (the worker also updates itself when idle, never during a build). The script installs the new binary and runs `hangar-worker check`, which asks the server whether this Mac's token is still valid. If it is (and the configuration points at the same server), it skips the code and the build-mode question, restarts the agent (a build in flight is cancelled with the reason, see [Where builds happen](#where-builds-happen)), runs the doctor and prints "Updated <name>". It never asks for a password. If the machine was removed in Hangar, it asks for a new code and enrolls the Mac again. If the server cannot be reached, it stops without enrolling anything. A configuration for a different server is replaced after a warning.
 
 `hangar-worker check [--config <file>]` exits 0 when the token is accepted (it prints the machine's name), 3 when the server refuses it, 4 when the server cannot be reached and 2 when the configuration cannot be read.
 

@@ -242,7 +242,8 @@ extension HangarServerApp {
     /// launch agent, as the script installs it for anyone). `buildMode` answers the script's question (`HANGAR_VM`):
     /// `.local` enrolls the Mac with builds on, building as the server's user; `.vm` enrolls it paused and leaves
     /// `vm setup` to the owner in Terminal (it needs sudo, which the server never runs). Without one the script picks
-    /// its default: VM builds on Apple silicon, local builds on Intel. Never touches a worker already set up here.
+    /// its default: VM builds on Apple silicon, local builds on Intel. The license helper needs sudo too, so a Mac that
+    /// builds locally gets its command as well. Never touches a worker already set up here.
     func startLocalWorkerInstall(buildMode: WorkerBuildMode? = nil) async throws -> LocalWorkerInstall {
         if let current = localWorkerSetup.current, current.state == .running { return current }
         guard let name = await localHostName.value(setup) else {
@@ -277,6 +278,8 @@ extension HangarServerApp {
         var environment = setup.scriptEnvironment
         environment["HANGAR_PAIRING_CODE"] = code
         environment["HANGAR_MACHINE_NAME"] = name
+        // The server may itself run in a terminal, where the script would ask for a password.
+        environment["HANGAR_LICENSE_HELPER"] = "0"
         switch buildMode {
         case .vm?: environment["HANGAR_VM"] = "1"
         case .local?: environment["HANGAR_VM"] = "0"
@@ -293,6 +296,7 @@ extension HangarServerApp {
         let childEnvironment = environment
         localWorkerSetup.run(
             secret: code, vmSetupCommand: "sudo \(Self.shellWord(worker)) vm setup",
+            licenseHelperCommand: "sudo \(Self.shellWord(worker)) xcode-license install",
             install: { onLine in try await installer.run(script: script, environment: childEnvironment, onLine: onLine) },
             finish: { try machines.all().first { $0.name.caseInsensitiveCompare(name) == .orderedSame } })
         return reserved

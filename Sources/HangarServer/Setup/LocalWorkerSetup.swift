@@ -45,9 +45,10 @@ final class LocalWorkerSetup: Sendable {
 
     /// Runs `install` in the reserved slot. `secret` is masked in every output line; `finish` names the enrolled
     /// machine once the script has succeeded (none is a failure). An install still running after `timeout` is
-    /// cancelled and fails. A machine enrolled paused waits for VM builds: the result then carries `vmSetupCommand`.
+    /// cancelled and fails. A machine enrolled paused waits for VM builds: the result then carries `vmSetupCommand`;
+    /// one enrolled with builds on builds locally, and the result carries `licenseHelperCommand`.
     func run(
-        secret: String, vmSetupCommand: String? = nil,
+        secret: String, vmSetupCommand: String? = nil, licenseHelperCommand: String? = nil,
         install: @escaping @Sendable (@escaping @Sendable (String) -> Void) async throws -> Int32,
         finish: @escaping @Sendable () throws -> Machine?
     ) {
@@ -99,6 +100,7 @@ final class LocalWorkerSetup: Sendable {
                 install?.machine = machine
                 install?.message = message
                 install?.vmSetupCommand = machine?.paused == true ? vmSetupCommand : nil
+                install?.licenseHelperCommand = machine?.paused == false ? licenseHelperCommand : nil
             }
         }
     }

@@ -516,7 +516,10 @@ private func scriptHostName(_ runner: RecordingProcessRunner, _ name: String = "
             let install = try await waitForInstall(client)
             #expect(install.state == .succeeded)
             #expect((install.vmSetupCommand != nil) == (mode == .vm))
+            // `vm setup` installs the license helper; a Mac that builds locally needs its command.
+            #expect(install.licenseHelperCommand?.hasSuffix("/.local/bin/hangar-worker xcode-license install") == (mode == .local ? true : nil))
         }
+        #expect(installer.runs.first?.environment["HANGAR_LICENSE_HELPER"] == "0", "the server never runs sudo")
         #expect(installer.runs.first?.environment["HANGAR_VM"] == variable)
     }
 

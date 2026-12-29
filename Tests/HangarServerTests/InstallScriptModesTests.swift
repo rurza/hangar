@@ -7,7 +7,8 @@ import Testing
 /// How the install script sets up a Mac: for the user running it, building in VMs or locally. It runs for real
 /// against stubs of curl, sudo, launchctl, id and uname (first on PATH, so neither sudo nor launchctl ever runs), with
 /// HOME and TMPDIR in a temporary directory, under `script` so it has a terminal; what the test types goes to that
-/// terminal. The downloaded "hangar-worker" is a stub that logs its arguments.
+/// terminal. The downloaded "hangar-worker" is a stub that logs its arguments; its `xcode-license status` says the
+/// license helper is not installed unless STUB_LICENSE is 0.
 @Suite(.timeLimit(.minutes(1))) struct InstallScriptModesTests {
     struct Sandbox {
         let root: URL
@@ -27,6 +28,7 @@ import Testing
                 case $1 in
                     --help) exit 0 ;;
                     check) [ "${STUB_CHECK:-3}" = 0 ] && echo mini-2; exit "${STUB_CHECK:-3}" ;;
+                    xcode-license) exit "${STUB_LICENSE:-1}" ;;
                     doctor) echo '{"xcodes":[],"canSignWithoutPrompt":false}' ;;
                 esac
                 exit 0
@@ -50,7 +52,9 @@ import Testing
                 "sudo": #"""
                     #!/bin/sh
                     echo "sudo $*" >>"$STUB_LOG"
-                    exit 0
+                    # Control-C at the password prompt reaches the script too.
+                    [ "${STUB_SUDO:-0}" != interrupt ] || { kill -INT 0; exit 1; }
+                    exit "${STUB_SUDO:-0}"
                     """#,
                 // `print` fails: nothing is loaded.
                 "launchctl": #"""
@@ -93,15 +97,18 @@ import Testing
                 .write(to: directory.appendingPathComponent("config.json"))
         }
 
-        /// Runs the script, typing `typed` on its terminal; returns its exit status and the stub log's lines.
+        /// Runs the script, typing `typed` on its terminal (or, with `terminal` false, without one); returns its exit status and the stub log's lines.
         func run(
-            _ environment: [String: String], workerSHA256: String? = nil, typed: String? = nil
+            _ environment: [String: String], workerSHA256: String? = nil, typed: String? = nil, terminal: Bool = true
         ) throws -> (status: Int32, log: [String], output: String) {
             let script = root.appendingPathComponent("install.sh")
             try Data(InstallScript.render(origin: "http://studio:8787", workerSHA256: workerSHA256).utf8).write(to: script)
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-            process.arguments = ["-q", "/dev/null", "/bin/sh", script.path]
+            // A new session has no terminal, whatever the tests themselves run in.
+            process.executableURL = URL(fileURLWithPath: terminal ? "/usr/bin/script" : "/usr/bin/perl")
+            process.arguments = terminal
+                ? ["-q", "/dev/null", "/bin/sh", script.path]
+                : ["-MPOSIX=setsid", "-e", "fork and do { wait; exit($? >> 8) }; setsid(); exec @ARGV", "/bin/sh", script.path]
             process.environment = [
                 "PATH": root.appendingPathComponent("stubs").path + ":/usr/bin:/bin:/usr/sbin:/sbin",
                 "HOME": home.path, "TMPDIR": root.appendingPathComponent("tmp").path,
@@ -209,14 +216,18 @@ import Testing
         #expect(!result.output.contains("Set up VM builds now?"))
     }
 
-    @Test func choosingLocalAtThePromptEnrollsWithBuildsOnAndNoVMSetup() throws {
+    @Test func choosingLocalAtThePromptEnrollsWithBuildsOnAndInstallsOnlyTheLicenseHelper() throws {
         let sandbox = try Sandbox()
         defer { sandbox.cleanUp() }
         let result = try sandbox.run(Self.admin.merging(["HANGAR_VM_SETUP": ""]) { $1 }, typed: "2\n")
         #expect(result.status == 0, "\(result.output)")
         #expect(result.output.contains("mini-2 builds on this Mac, as adam."), "\(result.output)")
         #expect(try body(sandbox).contains(#""paused":false"#))
-        #expect(!result.log.contains { $0.hasPrefix("sudo") })
+        let agent = try #require(result.log.firstIndex { $0.hasPrefix("launchctl bootstrap") })
+        #expect(
+            result.log[agent...].filter { $0.hasPrefix("sudo") } == ["sudo \(workerPath(sandbox)) xcode-license install"],
+            "\(result.log)")
+        #expect(result.log[..<agent].allSatisfy { !$0.hasPrefix("sudo") })
         #expect(result.output.contains("Can sign without a prompt"), "local builds sign with the login keychain")
     }
 
@@ -229,6 +240,52 @@ import Testing
         #expect(!result.output.contains("Keychain Access"), "host signing advice is for local builds")
         #expect(result.output.contains("Builds stay paused on mini-2 until VM builds are set up. When you are ready, run: sudo \(workerPath(sandbox)) vm setup"), "\(result.output)")
         #expect(result.output.contains("resume builds on its card"))
+        #expect(result.output.contains("sudo \(workerPath(sandbox)) xcode-license install"), "for a Mac that builds directly instead")
+    }
+
+    // MARK: The license helper
+
+    static let local = admin.merging(["HANGAR_VM": "0"]) { $1 }
+
+    /// Whoever cannot or will not type a password now gets the command, and never a sudo that fails or hangs; a Mac
+    /// that has the helper gets neither.
+    @Test(arguments: [
+        (["HANGAR_LICENSE_HELPER": "0"], true, true),
+        ([:], false, true),
+        (["STUB_GROUPS": "staff everyone"], true, true),
+        (["HANGAR_NO_LAUNCHD": "1"], true, true),
+        (["STUB_LICENSE": "0"], true, false),
+    ] as [([String: String], Bool, Bool)])
+    func theLicenseHelperCommandIsPrintedInsteadOfCallingSudo(
+        environment: [String: String], terminal: Bool, printed: Bool
+    ) throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.cleanUp() }
+        let result = try sandbox.run(Self.local.merging(environment) { $1 }, terminal: terminal)
+        #expect(result.status == 0, "\(result.output)")
+        #expect(!result.log.contains { $0.hasPrefix("sudo") }, "\(result.log)")
+        #expect(result.output.contains("sudo \(workerPath(sandbox)) xcode-license install") == printed, "\(result.output)")
+    }
+
+    /// The Mac is enrolled and works without the helper: a failed install, or Control-C at the password, is a warning.
+    @Test(arguments: ["1", "interrupt"])
+    func aRefusedLicenseHelperOnlyWarns(sudo: String) throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.cleanUp() }
+        let result = try sandbox.run(Self.local.merging(["STUB_SUDO": sudo]) { $1 })
+        #expect(result.status == 0, "\(result.output)")
+        #expect(result.log.contains("sudo \(workerPath(sandbox)) xcode-license install"))
+        #expect(result.output.contains("warning: ") && result.output.contains("run: sudo \(workerPath(sandbox)) xcode-license install"), "\(result.output)")
+    }
+
+    @Test func vmSetupLeavesTheLicenseHelperOutWhenAsked() throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.cleanUp() }
+        let result = try sandbox.run(Self.admin.merging(["HANGAR_VM_SETUP": "1", "HANGAR_LICENSE_HELPER": "0"]) { $1 })
+        #expect(result.status == 0, "\(result.output)")
+        #expect(
+            result.log.filter { $0.hasPrefix("sudo") } == ["sudo \(workerPath(sandbox)) vm setup --skip-license-helper"],
+            "\(result.log)")
     }
 
     /// Setting up VM builds needs sudo: a standard account is told what an administrator runs.
@@ -262,7 +319,8 @@ import Testing
         #expect(!result.log.contains { $0.hasSuffix("vm setup") })
     }
 
-    @Test func anUpdateIsNotAskedAndNotOfferedVMSetup() throws {
+    /// An update never asks for a password, also when the Mac lacks the license helper: it only names the command.
+    @Test func anUpdateIsNotAskedAndNeverCallsSudo() throws {
         let sandbox = try Sandbox()
         defer { sandbox.cleanUp() }
         try sandbox.writeConfig(server: "http://studio:8787")
@@ -270,6 +328,7 @@ import Testing
         #expect(result.status == 0, "\(result.output)")
         #expect(!result.output.contains("How should"))
         #expect(!result.log.contains { $0.contains("/api/v1/enroll") })
-        #expect(!result.log.contains { $0.hasSuffix("vm setup") })
+        #expect(!result.log.contains { $0.hasPrefix("sudo") })
+        #expect(result.output.contains("sudo \(workerPath(sandbox)) xcode-license install"), "\(result.output)")
     }
 }

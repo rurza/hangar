@@ -57,7 +57,7 @@ You need macOS 15 or later, Xcode, and Tailscale on every Mac. Apple silicon is 
    curl -fsSL http://<server>:8787/install | sh
    ```
 
-   Choose VM builds, and the installer sets up everything in one `sudo` step: the network filter that keeps VMs off your network, a VM image with your Xcode, and a [helper](docs/worker-setup.md#the-license-helper) that accepts the license of every later Xcode in your name (`--skip-license-helper` leaves it out). On a Mac that builds without VMs, install that helper with `sudo ~/.local/bin/hangar-worker xcode-license install`.
+   Choose VM builds, and the installer sets up everything in one `sudo` step: the network filter that keeps VMs off your network, a VM image with your Xcode, and a [helper](docs/worker-setup.md#the-license-helper) that accepts the license of every later Xcode in your name (`HANGAR_LICENSE_HELPER=0` after the pipe leaves it out). On a Mac that builds without VMs, it installs only that helper with `sudo`.
 
 4. **Add an app and deploy.** Pick the repository, let Hangar suggest a workflow from your project (or keep a [`.hangar.yml`](docs/hangar-yml.md) in the repo), and press Deploy.
 

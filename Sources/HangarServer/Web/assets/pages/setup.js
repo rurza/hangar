@@ -659,6 +659,7 @@ function machinesStep(getStatus, onChange, context) {
           : problem(install.message ?? 'The install failed.');
       replaceChildren(local, head,
         install.state === 'succeeded' && install.vmSetupCommand ? vmSetupNext(install.vmSetupCommand) : null,
+        install.state === 'succeeded' && install.licenseHelperCommand ? licenseHelperNext(install.licenseHelperCommand) : null,
         log,
         install.state === 'failed' ? h('div', { class: 'card-actions' }, useThisMacButton('Try Again', lastMode)) : null);
       queueMicrotask(() => { log.scrollTop = log.scrollHeight; });
@@ -718,7 +719,7 @@ function machinesStep(getStatus, onChange, context) {
       'A build cannot read your files or Hangar’s data. Takes one command in Terminal afterwards and about 65 GB '
       + 'of disk (a 26 GB download).');
     const host = choice('local', 'Directly on this Mac, as you.',
-      'Nothing more to set up and warm caches, but a build can read your files and Hangar’s data.');
+      'Takes builds at once and keeps warm caches, but a build can read your files and Hangar’s data.');
     replaceChildren(local,
       h('p', { class: 'card-detail' },
         `Build on ${status.localHostName}, the Mac Hangar runs on: Hangar installs its worker for your user `
@@ -739,6 +740,19 @@ function machinesStep(getStatus, onChange, context) {
       h('pre', { class: 'code-block', tabindex: '0', 'aria-label': 'VM setup command' }, h('code', null, command)),
       h('p', { class: 'card-note' },
         'To build directly on this Mac instead, as your user, resume builds on its card below.'));
+  }
+
+  /**
+   * After a one-click install that builds locally: the optional helper for later Xcode licenses, which needs sudo in
+   * Terminal. The command itself says what it agrees to.
+   */
+  function licenseHelperNext(command) {
+    return h('div', { class: 'local-next' },
+      h('p', { class: 'card-detail' },
+        'Builds can start now. When an Xcode update brings a new license, they stop until someone accepts it. To let '
+        + 'Hangar accept this and every later Xcode license on this Mac in your name, without asking, run this once in '
+        + 'Terminal on this Mac (it asks for your password):'),
+      h('pre', { class: 'code-block', tabindex: '0', 'aria-label': 'License helper command' }, h('code', null, command)));
   }
 
   /** `serverURL` when it is another server than the one this page came from (another port: both run on this Mac). */
