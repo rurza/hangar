@@ -409,6 +409,15 @@ final class FetchingRunner: ProcessRunner {
         let provisioning = JobProvisioning(missing: Self.missing, developmentKey: key, appStoreConnectUnreachable: unreachable)
         #expect((JobRunner.GuestSigning.problem(provisioning, platform: platform) != nil) == fails)
     }
+
+    /// A 401 is App Store Connect's answer: the reason names the key, not a silence that another build would cure.
+    @Test func aRefusedKeyFailsAMacArchiveWithTheTrueReason() throws {
+        let provisioning = JobProvisioning(missing: Self.missing, appStoreConnectUnreachable: true, appStoreConnectRefusedKey: true)
+        let problem = try #require(JobRunner.GuestSigning.problem(provisioning, platform: .macOS))
+        #expect(problem.contains("refused Hangar's key (HTTP 401), even after it was asked again"))
+        #expect(problem.contains("Settings › App Store Connect"))
+        #expect(!problem.contains("did not answer"))
+    }
 }
 
 @Suite(.timeLimit(.minutes(1))) struct GuestCopyTests {

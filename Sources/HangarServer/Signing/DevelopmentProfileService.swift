@@ -22,7 +22,7 @@ import Logging
 /// (`ASCDevelopmentProfileType` has no such case) and logs every profile it creates. What it cannot provide is
 /// listed as missing, with the reason. The optional development key then comes along for the guest's
 /// `-allowProvisioningUpdates` when the whole request failed (no key, no certificate, App Store Connect
-/// unreachable…), when the guess left anything missing, or, for a listed request, when a missing ID is one of the
+/// unreachable or refusing the key…), when the guess left anything missing, or, for a listed request, when a missing ID is one of the
 /// app's own (`root`, `root.*`, `root-*`) and no listed ID was refused: listing a made-up ID of someone else's does
 /// not summon it, and a refused ID cannot have Xcode create the profile the server just refused.
 ///
@@ -39,7 +39,7 @@ public actor DevelopmentProfileService {
     let knownApps: @Sendable () throws -> [App]
     let factory: @Sendable (ASCCredentials) -> any AppStoreConnectClient
     let now: @Sendable () -> Date
-    /// Waits between the tries of a request App Store Connect did not answer.
+    /// Waits between the tries of a request App Store Connect did not answer, or refused the key for.
     let clock: any Clock<Duration>
     private let logger = Logger(label: "app.hangar.server.profiles")
     private var inFlight: [String: Task<JobProvisioning, Never>] = [:]
@@ -119,40 +119,46 @@ public actor DevelopmentProfileService {
         return identifiers.sorted().filter { seen.insert($0.lowercased()).inserted }
     }
 
-    /// How long to wait before each new try when App Store Connect did not answer. Each request may itself take
+    /// How long to wait before each new try when App Store Connect did not answer, or refused the key. Each request may itself take
     /// URLSession's 60 s, and the worker gives up on the whole answer after 300 s.
-    static let unansweredRetryDelays: [Duration] = [.seconds(5), .seconds(15)]
+    static let retryDelays: [Duration] = [.seconds(5), .seconds(15)]
 
     /// Whether App Store Connect did not answer `error`'s request (no connection, a timeout, a 5xx), so that asking
-    /// again may work; a refusal (4xx) or an answer Hangar cannot read will not.
+    /// again may work; a refusal (another 4xx than `isRefusedKey`'s) or an answer Hangar cannot read will not.
     static func isUnanswered(_ error: any Error) -> Bool {
         if case ASCError.http(let status, _) = error { return status >= 500 }
         return (error as NSError).domain == NSURLErrorDomain
     }
 
+    /// Whether App Store Connect refused the key itself (HTTP 401). It sometimes does so once to a key that works
+    /// before and after, so this is asked again too; each try has a new client, and so a newly signed token.
+    static func isRefusedKey(_ error: any Error) -> Bool {
+        if case ASCError.http(status: 401, _) = error { return true }
+        return false
+    }
+
     private func lookUp(app: App, platform: Platform, useServerIdentity: Bool, listed: [String]?) async -> JobProvisioning {
         var result: JobProvisioning
         var keyMayCome: Bool
-        var delays = Self.unansweredRetryDelays[...]
+        var delays = Self.retryDelays[...]
         while true {
             do {
                 (result, keyMayCome) = try await profiles(
                     app: app, platform: platform, useServerIdentity: useServerIdentity, listed: listed)
             } catch {
-                let unanswered = Self.isUnanswered(error)
-                if unanswered, let delay = delays.popFirst() {
-                    logger.warning(
-                        "App Store Connect did not answer \(app.slug)’s request for development profiles (\(Self.reason(error))); asking again in \(delay)",
-                        metadata: ["app": "\(app.slug)"])
-                    try? await clock.sleep(for: delay)
-                    continue
-                }
+                let refused = Self.isRefusedKey(error)
+                let reason = refused ? Self.reason(error) : "App Store Connect could not be asked: \(Self.reason(error))"
                 result = JobProvisioning(
-                    missing: [MissingProfile(bundleID: app.name, reason: "App Store Connect could not be asked: \(Self.reason(error))")],
-                    appStoreConnectUnreachable: unanswered)
+                    missing: [MissingProfile(bundleID: app.name, reason: reason)],
+                    appStoreConnectUnreachable: refused || Self.isUnanswered(error), appStoreConnectRefusedKey: refused)
                 keyMayCome = true
             }
-            break
+            guard result.appStoreConnectUnreachable, let delay = delays.popFirst() else { break }
+            let reasons = Set(result.missing.map(\.reason)).sorted().joined(separator: "; ")
+            logger.warning(
+                "could not get \(app.slug)’s development profiles (\(reasons)); asking again in \(delay)",
+                metadata: ["app": "\(app.slug)"])
+            try? await clock.sleep(for: delay)
         }
         if keyMayCome {
             do {
@@ -246,7 +252,9 @@ public actor DevelopmentProfileService {
         return (result, keyMayCome)
     }
 
-    /// Reuses an active development profile with Hangar's certificate for each of `bundleIDs`, or creates one.
+    /// Reuses an active development profile with Hangar's certificate for each of `bundleIDs`, or creates one. When
+    /// App Store Connect refuses the key meanwhile, it creates no more and marks `result` for another try, which finds
+    /// the profiles created so far among the existing ones.
     private func provide(
         _ bundleIDs: [ASCBundleIdentifier], type: ASCDevelopmentProfileType, certificateID: String,
         client: any AppStoreConnectClient, app: App, into result: inout JobProvisioning
@@ -262,6 +270,10 @@ public actor DevelopmentProfileService {
                 result.profiles.append(Self.jobProfile(profile, bundleID: bundleID.identifier))
                 continue
             }
+            if result.appStoreConnectRefusedKey {
+                result.missing.append(MissingProfile(bundleID: bundleID.identifier, reason: Self.refusedKeyReason))
+                continue
+            }
             do {
                 if devices == nil { devices = try await client.enabledDeviceIDs(platform: type.devicePlatform) }
                 let name = Self.profileName(bundleID.identifier, on: now())
@@ -272,6 +284,10 @@ public actor DevelopmentProfileService {
                 logger.notice("\(note)", metadata: ["app": "\(app.slug)"])
                 result.notes.append(note)
                 result.profiles.append(Self.jobProfile(created, bundleID: bundleID.identifier))
+            } catch where Self.isRefusedKey(error) {
+                result.appStoreConnectRefusedKey = true
+                result.appStoreConnectUnreachable = true
+                result.missing.append(MissingProfile(bundleID: bundleID.identifier, reason: Self.refusedKeyReason))
             } catch {
                 result.missing.append(MissingProfile(
                     bundleID: bundleID.identifier, reason: "could not create its development profile: \(Self.reason(error))"))
@@ -293,8 +309,12 @@ public actor DevelopmentProfileService {
             bundleID: bundleID, name: profile.name, uuid: profile.uuid, isMac: profile.type == .macOS, content: profile.content)
     }
 
+    static let refusedKeyReason =
+        "App Store Connect refused Hangar’s key (HTTP 401): check the key in Settings › App Store Connect"
+
     private static func reason(_ error: any Error) -> String {
         switch error {
+        case _ where isRefusedKey(error): return refusedKeyReason
         case ASCError.http(let status, let body):
             let detail = body.split(separator: "\n").first.map { String($0.prefix(200)) } ?? ""
             return detail.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(detail)"

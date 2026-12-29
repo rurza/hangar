@@ -220,11 +220,16 @@ public struct JobProvisioning: Codable, Equatable, Sendable {
     /// App Store Connect could not be reached (a network error or a 5xx, even after the server asked again), so
     /// nothing was looked up. Signing without profiles would only fail later in Xcode, so the guest fails its
     /// archive step at once, Mac apps too. False in an older server's answer, which has no such key.
+    /// True after a refused key as well, so that an older worker, which does not know that field, fails at once too.
     public var appStoreConnectUnreachable: Bool
+    /// App Store Connect refused the server's key (HTTP 401), even after the server asked again with a new token.
+    /// False in an older server's answer, which has no such key.
+    public var appStoreConnectRefusedKey: Bool
 
     public init(
         profiles: [JobProvisioningProfile] = [], missing: [MissingProfile] = [], developmentKey: AppStoreConnectKey? = nil,
-        notes: [String] = [], teamID: String? = nil, appStoreConnectUnreachable: Bool = false
+        notes: [String] = [], teamID: String? = nil, appStoreConnectUnreachable: Bool = false,
+        appStoreConnectRefusedKey: Bool = false
     ) {
         self.profiles = profiles
         self.missing = missing
@@ -232,6 +237,7 @@ public struct JobProvisioning: Codable, Equatable, Sendable {
         self.notes = notes
         self.teamID = teamID
         self.appStoreConnectUnreachable = appStoreConnectUnreachable
+        self.appStoreConnectRefusedKey = appStoreConnectRefusedKey
     }
 
     public init(from decoder: any Decoder) throws {
@@ -242,6 +248,7 @@ public struct JobProvisioning: Codable, Equatable, Sendable {
             developmentKey: try container.decodeIfPresent(AppStoreConnectKey.self, forKey: .developmentKey),
             notes: try container.decode([String].self, forKey: .notes),
             teamID: try container.decodeIfPresent(String.self, forKey: .teamID),
-            appStoreConnectUnreachable: try container.decodeIfPresent(Bool.self, forKey: .appStoreConnectUnreachable) ?? false)
+            appStoreConnectUnreachable: try container.decodeIfPresent(Bool.self, forKey: .appStoreConnectUnreachable) ?? false,
+            appStoreConnectRefusedKey: try container.decodeIfPresent(Bool.self, forKey: .appStoreConnectRefusedKey) ?? false)
     }
 }

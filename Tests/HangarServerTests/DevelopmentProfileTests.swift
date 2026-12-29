@@ -21,6 +21,9 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         var bundleIDsStatus: Int?
         /// How many of the next bundle ID requests time out, as when App Store Connect does not answer.
         var unansweredBundleIDRequests = 0
+        /// How many of the next requests App Store Connect refuses with a 401: for bundle IDs, and to create a profile.
+        var refusedBundleIDRequests = 0
+        var refusedCreateRequests = 0
         var calls: [String] = []
         var created: [(name: String, type: ASCDevelopmentProfileType, bundle: String, certificates: [String], devices: [String])] = []
     }
@@ -51,6 +54,10 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
             if $0.unansweredBundleIDRequests > 0 {
                 $0.unansweredBundleIDRequests -= 1
                 throw URLError(.timedOut)
+            }
+            if $0.refusedBundleIDRequests > 0 {
+                $0.refusedBundleIDRequests -= 1
+                throw ASCError.http(status: 401, body: "NOT_AUTHORIZED")
             }
             if let status = $0.bundleIDsStatus { throw ASCError.http(status: status, body: "FORBIDDEN") }
             return $0.bundleIDs
@@ -89,11 +96,17 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
             if $0.refuseCreate.contains(bundleIDResourceID) {
                 throw ASCError.http(status: 409, body: "ENTITY_ERROR.RELATIONSHIP.INVALID: no devices")
             }
+            if $0.refusedCreateRequests > 0, !$0.created.isEmpty {
+                $0.refusedCreateRequests -= 1
+                throw ASCError.http(status: 401, body: "NOT_AUTHORIZED")
+            }
             $0.created.append((name, type, bundleIDResourceID, certificateIDs, deviceIDs))
-            return ASCProfile(
+            let profile = ASCProfile(
                 id: "P-\(bundleIDResourceID)", name: name, type: type, uuid: "UUID-\(bundleIDResourceID)",
                 content: Data("profile \(bundleIDResourceID)".utf8), expirationDate: nil, bundleIDResourceID: bundleIDResourceID,
                 certificateIDs: certificateIDs)
+            $0.profiles.append(profile)
+            return profile
         }
     }
 }
@@ -492,9 +505,58 @@ final class ProvisioningASC: AppStoreConnectClient, Sendable {
         #expect(result.appStoreConnectUnreachable == unreachable)
     }
 
+    /// A real archive lost its profiles to one 401 for a key that worked minutes later. A 401 is asked again like an
+    /// unanswered request, by a new client (a client signs one token and keeps it); a third one is final and says so.
+    @Test(arguments: [(refused: 2, isFinal: false), (refused: 3, isFinal: true)])
+    func aRefusedKeyIsAskedAgainWithANewToken(refused: Int, isFinal: Bool) async throws {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        state.refusedBundleIDRequests = refused
+        let asc = ProvisioningASC(state)
+        let clients = Mutex(0)
+        let service = DevelopmentProfileService(
+            credentials: { Self.team }, developmentKey: { nil }, identity: { Self.identity }, knownApps: { [] },
+            factory: { _ in
+                clients.withLock { $0 += 1 }
+                return asc
+            }, now: { Self.now }, clock: ImmediateClock())
+        let result = await service.provision(app: Self.app, platform: .macOS, useServerIdentity: true)
+        #expect(clients.withLock { $0 } == 3)
+        #expect(result.profiles.isEmpty == isFinal)
+        #expect(result.appStoreConnectRefusedKey == isFinal)
+        #expect(result.appStoreConnectUnreachable == isFinal, "an older worker stops a Mac archive only for this one")
+        #expect(result.missing.map(\.reason) == (isFinal
+            ? ["App Store Connect refused Hangar’s key (HTTP 401): check the key in Settings › App Store Connect"] : []))
+    }
+
+    /// A 401 in the middle of creating profiles is no missing profile either: the request is asked again, and the
+    /// profile the first try created is found, not created twice.
+    @Test func aKeyRefusedWhileCreatingProfilesIsAskedAgainWithoutDuplicates() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        state.refusedCreateRequests = 1
+        let asc = ProvisioningASC(state)
+        let result = await service(asc).provision(app: Self.app, platform: .iOS, useServerIdentity: true)
+        #expect(result.missing.isEmpty && !result.appStoreConnectRefusedKey)
+        #expect(result.profiles.map(\.uuid) == ["UUID-B1", "UUID-B2"])
+        #expect(asc.state.withLock { $0.created }.map(\.bundle) == ["B1", "B2"])
+    }
+
+    /// A final 401 while creating profiles does not bring the development key past a refused bundle ID.
+    @Test func aRefusedKeyDoesNotBringTheDevelopmentKeyForAnotherAppsID() async {
+        var state = ProvisioningASC.State()
+        state.bundleIDs = Self.bundles()
+        state.refusedCreateRequests = 3
+        let result = await service(ProvisioningASC(state, apps: Self.legiloAndBatFi), developmentKey: Self.developmentKey).provision(
+            app: Self.app, platform: .iOS, useServerIdentity: true,
+            bundleIDs: ["com.acme.batfi", "com.acme.legilo", "com.acme.legilo.widget"])
+        #expect(result.appStoreConnectRefusedKey)
+        #expect(result.developmentKey == nil)
+    }
+
     @Test func anOlderServersAnswerReachedAppStoreConnect() throws {
         let answer = try JSONDecoder().decode(JobProvisioning.self, from: Data(#"{"profiles":[],"missing":[],"notes":[]}"#.utf8))
-        #expect(!answer.appStoreConnectUnreachable)
+        #expect(!answer.appStoreConnectUnreachable && !answer.appStoreConnectRefusedKey)
     }
 
     @Test func aRequestWithoutAListDecodesAsTheGuess() throws {
