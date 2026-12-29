@@ -26,6 +26,9 @@ public struct VMJobRunner: JobRunning {
     public var slotWait: Duration = .seconds(900)
     /// How often a job whose VM could not start because two VMs already run tries again.
     public var roomRetry: Duration = .seconds(30)
+    /// How long, in all, the hand-over to a VM that is up makes lost SSH connections again, and the pause between tries.
+    static let reconnectLimit: Duration = .seconds(90)
+    static let reconnectPause: Duration = .seconds(2)
     /// Asked before a job's stale slot state is saved again: true when that is left for later (the Mac is paused).
     public var postponeSlotState: @Sendable () -> Bool = { false }
     /// What keeps an Xcode of this Mac from exporting (`XcodeReadiness`).
@@ -48,6 +51,8 @@ public struct VMJobRunner: JobRunning {
     /// Nil when VM jobs may run; checked again before every job.
     private let readiness: @Sendable () -> String?
     private let appStoreConnectFactory: JobRunner.AppStoreConnectFactory
+    /// The time the guest's clock is set to.
+    var now: @Sendable () -> Date = { Date() }
     /// Settable so tests can read what a job logged.
     var logger = Logger(label: "app.hangar.worker.vm")
 
@@ -169,7 +174,7 @@ public struct VMJobRunner: JobRunning {
             machine = vm.machine
             stale = vm.slotIsStale
             logger.info("job VM up at \(vm.address): \(vm.note)", metadata: metadata)
-            try await handOver(to: vm, image: image, slot: slot, user: user)
+            try await handOver(to: vm, image: image, slot: slot, user: user, metadata: metadata, cancelled: cancelled)
             let ran = await runGuest(
                 assignment, vm: vm, image: image, user: user, relayPort: port, token: token!, identity: guestIdentity,
                 useServerIdentity: ownIdentity == nil, cancelled: cancelled, stopReason: stopReason)
@@ -181,6 +186,8 @@ public struct VMJobRunner: JobRunning {
             } else {
                 outcome = ran
             }
+        } catch is HandOverCancelled {
+            outcome = .cancelled(stopReason())
         } catch VMError.tooManyVMs {
             outcome = .hostFailure("\(host.machineName) already runs two macOS VMs (perhaps one of its owner's); the job could not get a slot")
         } catch {
@@ -273,28 +280,87 @@ public struct VMJobRunner: JobRunning {
         case cancelled(String?)
     }
 
+    /// The job was cancelled while the hand-over could not reach its VM.
+    struct HandOverCancelled: Error {}
+
+    /// The hand-over's last lost connection, after `reconnectLimit`.
+    struct StillUnreachable: Error, CustomStringConvertible {
+        var error: GuestCommandError
+        var triedAgainFor: Duration
+        var description: String { "\(error) (tried again for \(triedAgainFor.components.seconds) s)" }
+    }
+
     /// As `admin`: the guest's name, its clock, and fresh entropy (every clone resumes with the same RNG state). Then
     /// the worker binary into the build user's home.
-    func handOver(to vm: RunningVM, image: VMImage, slot: Int, user: String) async throws {
+    ///
+    /// On a loaded Mac a connection can time out although the VM answered a moment ago. Nothing of the job has run
+    /// yet and every step may run twice, so a lost connection is made again (`reconnecting`).
+    func handOver(
+        to vm: RunningVM, image: VMImage, slot: Int, user: String, metadata: Logger.Metadata, cancelled: @Sendable () -> Bool
+    ) async throws {
         let ssh = host.ssh(for: image.directory)
         let name = Self.guestName(machine: host.machineName, slot: slot)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.dateFormat = "MMddHHmmyyyy.ss"
-        var entropy = [UInt8](repeating: 0, count: 64)
-        _ = SecRandomCopyBytes(kSecRandomDefault, entropy.count, &entropy)
-        let script = [
-            "sudo -n scutil --set ComputerName \(GuestSSH.quote(name))",
-            "sudo -n scutil --set LocalHostName \(GuestSSH.quote(name))",
-            "sudo -n date -u \(formatter.string(from: Date())) >/dev/null",
-            "base64 -d > /dev/random",
-        ].joined(separator: " && ")
-        try await ssh.require(
-            "prepare the VM", user: "admin", host: vm.address, script,
-            input: SensitiveText(Data(entropy).base64EncodedString() + "\n"))
-        try await ssh.require("create the worker's directory", user: user, host: vm.address, "mkdir -p -m 0700 .hangar/bin")
-        try await ssh.copy(file: workerBinary, user: user, host: vm.address, to: Self.guestBinary)
+        var spent = Duration.zero
+        try await reconnecting(spent: &spent, metadata: metadata, cancelled: cancelled) {
+            // Made for each try: the guest's clock gets the time of the try that reaches it.
+            var entropy = [UInt8](repeating: 0, count: 64)
+            _ = SecRandomCopyBytes(kSecRandomDefault, entropy.count, &entropy)
+            let script = [
+                "sudo -n scutil --set ComputerName \(GuestSSH.quote(name))",
+                "sudo -n scutil --set LocalHostName \(GuestSSH.quote(name))",
+                "sudo -n date -u \(formatter.string(from: now())) >/dev/null",
+                "base64 -d > /dev/random",
+            ].joined(separator: " && ")
+            try await ssh.require(
+                "prepare the VM", user: "admin", host: vm.address, script,
+                input: SensitiveText(Data(entropy).base64EncodedString() + "\n"))
+        }
+        try await reconnecting(spent: &spent, metadata: metadata, cancelled: cancelled) {
+            try await ssh.require("create the worker's directory", user: user, host: vm.address, "mkdir -p -m 0700 .hangar/bin")
+        }
+        try await reconnecting(spent: &spent, metadata: metadata, cancelled: cancelled) {
+            try await ssh.copy(file: workerBinary, user: user, host: vm.address, to: Self.guestBinary)
+        }
+    }
+
+    /// Runs `step`, and again while ssh cannot connect or loses the connection (status 255), until the hand-over has
+    /// `spent` `reconnectLimit` on that or the job is cancelled. A command that failed in the guest is final at once.
+    /// Only for steps that may run twice.
+    private func reconnecting(
+        spent: inout Duration, metadata: Logger.Metadata, cancelled: @Sendable () -> Bool, _ step: () async throws -> Void
+    ) async throws {
+        var sinceFirstLoss: (() -> Duration)?
+        while true {
+            do {
+                try await step()
+                if let lost = sinceFirstLoss?() {
+                    spent += lost
+                    logger.info("reached the VM again after \(lost.components.seconds) s", metadata: metadata)
+                }
+                return
+            } catch let error as GuestCommandError where error.exitCode == 255 {
+                if cancelled() { throw HandOverCancelled() }
+                let elapsed = sinceFirstLoss ?? Self.stopwatch(host.clock)
+                let total = spent + elapsed()
+                guard total < Self.reconnectLimit else { throw StillUnreachable(error: error, triedAgainFor: total) }
+                if sinceFirstLoss == nil {
+                    logger.warning("\(error); trying again every \(Self.reconnectPause)", metadata: metadata)
+                }
+                sinceFirstLoss = elapsed
+                try await host.clock.sleep(for: Self.reconnectPause)
+                if cancelled() { throw HandOverCancelled() }
+            }
+        }
+    }
+
+    /// The time since this call, on `clock`.
+    private static func stopwatch(_ clock: some Clock<Duration>) -> () -> Duration {
+        let start = clock.now
+        return { start.duration(to: clock.now) }
     }
 
     /// Runs a handed-off archive's export, post-actions, artifact upload and cleanup on this Mac, in the job's own

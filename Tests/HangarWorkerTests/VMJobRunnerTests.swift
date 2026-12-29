@@ -1,5 +1,6 @@
 import Foundation
 import HangarCore
+import Logging
 import Synchronization
 import Testing
 
@@ -197,20 +198,27 @@ struct ImmediateClock: Clock {
 }
 
 /// A clock whose sleeps return at once, each after `onSleep` was told its number (from 1): a test changes what the next
-/// look finds.
+/// look finds. Its time moves on only by what was slept.
 struct SteppedClock: Clock {
     let onSleep: @Sendable (Int) -> Void
     private let sleeps = Sleeps()
+    private let start = ContinuousClock.now
 
-    private final class Sleeps: Sendable { let count = Mutex(0) }
+    private final class Sleeps: Sendable { let state = Mutex((count: 0, slept: Duration.zero)) }
 
     init(onSleep: @escaping @Sendable (Int) -> Void) { self.onSleep = onSleep }
 
-    var now: ContinuousClock.Instant { ContinuousClock.now }
+    /// How long the sleeps would have taken in all.
+    var slept: Duration { sleeps.state.withLock { $0.slept } }
+    var now: ContinuousClock.Instant { start + slept }
     var minimumResolution: Duration { .zero }
     func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
         try Task.checkCancellation()
-        onSleep(sleeps.count.withLock { $0 += 1; return $0 })
+        onSleep(sleeps.state.withLock {
+            $0.slept = max($0.slept, start.duration(to: deadline))
+            $0.count += 1
+            return $0.count
+        })
         await Task.yield()
     }
 }
@@ -234,9 +242,11 @@ struct SteppedClock: Clock {
         }
 
         func jobRunner(
-            readiness: @escaping @Sendable () -> String? = { nil }, grace: Duration = .seconds(5), timeout: Duration? = nil
+            readiness: @escaping @Sendable () -> String? = { nil }, grace: Duration = .seconds(5), timeout: Duration? = nil,
+            clock: any Clock<Duration> = ContinuousClock()
         ) -> VMJobRunner {
             var launcherConfig = VMLauncher(host: fixture.host(engine, runner: runner))
+            launcherConfig.host.clock = clock
             launcherConfig.pollInterval = .milliseconds(10)
             var jobRunner = VMJobRunner(
                 launcher: launcherConfig, connection: connection, serverURL: URL(string: "http://mini:8787")!,
@@ -392,6 +402,85 @@ struct SteppedClock: Clock {
         #expect(setup.jobDirectories.isEmpty)
         #expect(setup.launcher.sessions.isEmpty)
         #expect(setup.pool.freeCount == 1)
+    }
+
+    // MARK: Hand-over
+
+    static func isPreparation(_ command: ProcessCommand) -> Bool { command.arguments.last?.contains("sudo -n date -u ") == true }
+    static func isBinaryCopy(_ command: ProcessCommand) -> Bool { command.executable == "/bin/sh" }
+    static let bannerTimeout = "Connection timed out during banner exchange"
+
+    /// Under heavy load an ssh connection right after the one that found the VM up can still time out. Nothing of the
+    /// job has run by then, so one lost connection must not end it.
+    @Test func aConnectionLostDuringTheHandOverIsMadeAgain() async throws {
+        let setup = try Setup(script: Self.succeeding)
+        defer { setup.fixture.cleanUp() }
+        // The preparation's first two connections and the copy's first one fail.
+        let failures = Mutex((preparation: 2, copy: 1))
+        setup.runner.script({ command in
+            failures.withLock { left in
+                if Self.isPreparation(command), left.preparation > 0 { left.preparation -= 1; return true }
+                if Self.isBinaryCopy(command), left.copy > 0 { left.copy -= 1; return true }
+                return false
+            }
+        }, lines: [Self.bannerTimeout], exitCode: 255)
+        let clock = SteppedClock { _ in }
+        let record = LogRecord()
+        var jobRunner = setup.jobRunner(clock: clock)
+        jobRunner.logger = record.logger
+        // 2026-12-29 10:00:00 UTC, a minute later at every look.
+        let looks = Mutex(0)
+        jobRunner.now = { Date(timeIntervalSince1970: 1_798_538_400 + 60 * Double(looks.withLock { $0 += 1; return $0 - 1 })) }
+        let result = await jobRunner.run(Self.archive(), cancelled: { false }, stopReason: { nil })
+
+        #expect(result.status == .succeeded, "\(result)")
+        // The guest's clock is set to the time of the try that reaches it, not of the first one.
+        let times = setup.runner.commands.filter(Self.isPreparation).compactMap { $0.arguments.last?.firstMatch(of: /date -u ([0-9.]+)/)?.1 }
+        #expect(times == ["122910002026.00", "122910012026.00", "122910022026.00"])
+        #expect(setup.runner.commands.filter(Self.isBinaryCopy).count == 2)
+        let warnings = record.messages.withLock { $0.filter { $0.level == .warning }.map(\.message) }
+        #expect(warnings.count == 2 && warnings.allSatisfy { $0.contains(Self.bannerTimeout) && $0.contains("trying again") }, "\(warnings)")
+    }
+
+    @Test func aVMThatStaysOutOfReachDuringTheHandOverFailsTheJobAfterABoundedTime() async throws {
+        let setup = try Setup(script: Self.succeeding)
+        defer { setup.fixture.cleanUp() }
+        setup.runner.script(Self.isPreparation, lines: [Self.bannerTimeout], exitCode: 255)
+        let clock = SteppedClock { _ in }
+        let result = await setup.jobRunner(clock: clock).run(Self.archive(), cancelled: { false }, stopReason: { nil })
+
+        #expect(result.status == .failed)
+        let reason = try #require(result.failureReason)
+        #expect(reason.hasPrefix("could not start the build VM on test-mac: prepare the VM: ssh could not reach the VM"), "\(reason)")
+        #expect(reason.contains(Self.bannerTimeout) && reason.contains("tried again for 90 s"), "\(reason)")
+        #expect(setup.launcher.sessions.isEmpty)
+        #expect(setup.pool.freeCount == 1)
+    }
+
+    /// The command ran in the guest and said no: asking again would only hide why.
+    @Test func aHandOverCommandThatFailsInTheGuestIsFinalAtOnce() async throws {
+        let setup = try Setup(script: Self.succeeding)
+        defer { setup.fixture.cleanUp() }
+        setup.runner.script(Self.isPreparation, lines: ["sudo: a password is required"], exitCode: 1)
+        let result = await setup.jobRunner(clock: SteppedClock { _ in }).run(
+            Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.failureReason
+            == "could not start the build VM on test-mac: prepare the VM: exited with status 1: sudo: a password is required")
+        #expect(setup.runner.commands.filter(Self.isPreparation).count == 1)
+    }
+
+    @Test func aJobCancelledWhileItsVMIsOutOfReachEndsAsCancelled() async throws {
+        let setup = try Setup(script: Self.succeeding)
+        defer { setup.fixture.cleanUp() }
+        setup.runner.script(Self.isPreparation, lines: [Self.bannerTimeout], exitCode: 255)
+        let stop = StopFlag()
+        let clock = SteppedClock { sleep in if sleep == 2 { stop.set(.guestStopped) } }
+        let result = await setup.jobRunner(clock: clock).run(
+            Self.archive(), cancelled: { stop.value != nil }, stopReason: { "stopped" })
+        #expect(result == JobResult(status: .cancelled, failureReason: "stopped"))
+        // No connection is made after the cancel.
+        #expect(setup.runner.commands.filter(Self.isPreparation).count == 2)
+        #expect(setup.engine.machines.first?.calls.last == .stop)
     }
 
     /// The server's identity comes in the assignment and goes to the guest in the bundle, not in the bundle's copy of
