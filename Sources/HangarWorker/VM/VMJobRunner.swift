@@ -27,8 +27,11 @@ public struct VMJobRunner: JobRunning {
     /// How often a job whose VM could not start because two VMs already run tries again.
     public var roomRetry: Duration = .seconds(30)
     /// How long, in all, the hand-over to a VM that is up makes lost SSH connections again, and the pause between tries.
+    /// The copy of a finished archive out of the VM has the same, for itself.
     static let reconnectLimit: Duration = .seconds(90)
     static let reconnectPause: Duration = .seconds(2)
+    /// How often a running copy out of the VM looks for a cancel.
+    var copyCancelPoll: Duration = .seconds(1)
     /// Asked before a job's stale slot state is saved again: true when that is left for later (the Mac is paused).
     public var postponeSlotState: @Sendable () -> Bool = { false }
     /// What keeps an Xcode of this Mac from exporting (`XcodeReadiness`).
@@ -180,13 +183,17 @@ public struct VMJobRunner: JobRunning {
                 useServerIdentity: ownIdentity == nil, cancelled: cancelled, stopReason: stopReason)
             if case .handedOff(let handOff) = ran {
                 // Copied out while the VM still runs; nothing of the guest's runs on this Mac.
-                outcome = await collect(
-                    handOff, from: vm, image: image, user: user, scheme: assignment.job.action.scheme,
-                    projectDirectory: assignment.workflow.projectDirectory, into: hostRunner(job).layout(for: hostAssignment))
+                let layout = hostRunner(job).layout(for: hostAssignment)
+                let (scheme, projectDirectory) = (assignment.job.action.scheme, assignment.workflow.projectDirectory)
+                outcome = try await stoppingOnCancel(cancelled) {
+                    try await collect(
+                        handOff, from: vm, image: image, user: user, scheme: scheme, projectDirectory: projectDirectory,
+                        into: layout, metadata: metadata, cancelled: cancelled)
+                }
             } else {
                 outcome = ran
             }
-        } catch is HandOverCancelled {
+        } catch is JobCancelled {
             outcome = .cancelled(stopReason())
         } catch VMError.tooManyVMs {
             outcome = .hostFailure("\(host.machineName) already runs two macOS VMs (perhaps one of its owner's); the job could not get a slot")
@@ -280,10 +287,10 @@ public struct VMJobRunner: JobRunning {
         case cancelled(String?)
     }
 
-    /// The job was cancelled while the hand-over could not reach its VM.
-    struct HandOverCancelled: Error {}
+    /// The job was cancelled while its VM could not be reached, or its archive was being copied out.
+    struct JobCancelled: Error {}
 
-    /// The hand-over's last lost connection, after `reconnectLimit`.
+    /// The last lost connection of the hand-over or the copy out, after `reconnectLimit`.
     struct StillUnreachable: Error, CustomStringConvertible {
         var error: GuestCommandError
         var triedAgainFor: Duration
@@ -327,23 +334,25 @@ public struct VMJobRunner: JobRunning {
         }
     }
 
-    /// Runs `step`, and again while ssh cannot connect or loses the connection (status 255), until the hand-over has
-    /// `spent` `reconnectLimit` on that or the job is cancelled. A command that failed in the guest is final at once.
-    /// Only for steps that may run twice.
-    private func reconnecting(
-        spent: inout Duration, metadata: Logger.Metadata, cancelled: @Sendable () -> Bool, _ step: () async throws -> Void
-    ) async throws {
+    /// Runs `step`, and again while ssh cannot connect or loses the connection (status 255), until the hand-over (or
+    /// the copy out) has `spent` `reconnectLimit` on that or the job is cancelled. The try that gets through does not
+    /// count: a big archive's copy may take minutes. A command that failed in the guest is final at once. Only for
+    /// steps that may run twice.
+    private func reconnecting<Value>(
+        spent: inout Duration, metadata: Logger.Metadata, cancelled: @Sendable () -> Bool, _ step: () async throws -> Value
+    ) async throws -> Value {
         var sinceFirstLoss: (() -> Duration)?
         while true {
+            let lost = sinceFirstLoss?()
             do {
-                try await step()
-                if let lost = sinceFirstLoss?() {
+                let value = try await step()
+                if let lost {
                     spent += lost
                     logger.info("reached the VM again after \(lost.components.seconds) s", metadata: metadata)
                 }
-                return
+                return value
             } catch let error as GuestCommandError where error.exitCode == 255 {
-                if cancelled() { throw HandOverCancelled() }
+                if cancelled() { throw JobCancelled() }
                 let elapsed = sinceFirstLoss ?? Self.stopwatch(host.clock)
                 let total = spent + elapsed()
                 guard total < Self.reconnectLimit else { throw StillUnreachable(error: error, triedAgainFor: total) }
@@ -352,8 +361,25 @@ public struct VMJobRunner: JobRunning {
                 }
                 sinceFirstLoss = elapsed
                 try await host.clock.sleep(for: Self.reconnectPause)
-                if cancelled() { throw HandOverCancelled() }
+                if cancelled() { throw JobCancelled() }
             }
+        }
+    }
+
+    /// Runs `work`, and stops it when the job is cancelled: throws `JobCancelled` then, without waiting for a copy that
+    /// is running.
+    private func stoppingOnCancel(
+        _ cancelled: @escaping @Sendable () -> Bool, _ work: @escaping @Sendable () async throws -> Outcome
+    ) async throws -> Outcome {
+        try await withThrowingTaskGroup(of: Outcome.self) { [copyCancelPoll] group in
+            defer { group.cancelAll() }
+            group.addTask { try await work() }
+            // Real time, whatever clock the waits are on: a copy takes real time.
+            group.addTask {
+                while !cancelled() { try await Task.sleep(for: copyCancelPoll) }
+                throw JobCancelled()
+            }
+            return try await group.next()!
         }
     }
 
@@ -374,10 +400,13 @@ public struct VMJobRunner: JobRunning {
 
     /// Copies the guest's archive, result bundle, TestFlight notes and full log to `layout`. The paths come from the
     /// guest, so each must look like what it says it is before anything is copied.
+    ///
+    /// The archive is finished and nowhere else, and every copy may run twice (`GuestSSH.fetch`), so a lost connection
+    /// is made again (`reconnecting`). Throws only `JobCancelled`.
     func collect(
         _ handOff: ArchiveHandOff, from vm: RunningVM, image: VMImage, user: String, scheme: String,
-        projectDirectory: String, into layout: WorkspaceLayout
-    ) async -> Outcome {
+        projectDirectory: String, into layout: WorkspaceLayout, metadata: Logger.Metadata, cancelled: @Sendable () -> Bool
+    ) async throws -> Outcome {
         func plausible(_ path: String, _ suffix: String) -> Bool {
             path.hasPrefix("/") && path.hasSuffix(suffix) && !path.split(separator: "/").contains("..")
         }
@@ -385,18 +414,26 @@ public struct VMJobRunner: JobRunning {
             plausible(handOff.testFlightDirectory, "/TestFlight"), plausible(handOff.fullLogPath, ".txt")
         else { return .hostFailure("the build VM handed off paths that are not an archive's") }
         let ssh = host.ssh(for: image.directory)
+        var spent = Duration.zero
+        func fetch(_ remote: String, to local: String) async throws -> Bool {
+            try await reconnecting(spent: &spent, metadata: metadata, cancelled: cancelled) {
+                try await ssh.fetch(user: user, host: vm.address, remotePath: remote, to: local)
+            }
+        }
         let testFlight = layout.repository + (projectDirectory == "." ? "" : "/" + projectDirectory) + "/TestFlight"
         do {
             try FileManager.default.createDirectory(
                 atPath: layout.jobDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            guard try await ssh.fetch(user: user, host: vm.address, remotePath: handOff.archivePath, to: layout.archive(scheme: scheme))
+            guard try await fetch(handOff.archivePath, to: layout.archive(scheme: scheme))
             else { return .hostFailure("the build VM handed off an archive it does not have") }
             for (remote, local) in [
                 (handOff.resultBundlePath, layout.resultBundle), (handOff.testFlightDirectory, testFlight),
                 (handOff.fullLogPath, layout.fullLog),
             ] {
-                _ = try await ssh.fetch(user: user, host: vm.address, remotePath: remote, to: local)
+                _ = try await fetch(remote, to: local)
             }
+        } catch let error as JobCancelled {
+            throw error
         } catch {
             return .hostFailure("could not copy the archive out of the build VM on \(host.machineName): \(error)")
         }

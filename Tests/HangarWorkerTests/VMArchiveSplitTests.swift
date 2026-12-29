@@ -33,14 +33,24 @@ final class FetchingRunner: ProcessRunner {
     let recording = RecordingProcessRunner()
     /// A link to put into the copied archive, to check that the host refuses it.
     let planted = Mutex<String?>(nil)
+    /// Runs as each copy starts, with its number (from 1): a test makes one take long.
+    let onCopy = Mutex<(@Sendable (Int) async throws -> Void)?>(nil)
+    private let copies = Mutex(0)
+
+    static func isCopy(_ command: ProcessCommand) -> Bool {
+        command.executable == "/bin/bash" && command.arguments.last?.contains("/usr/bin/tar -xf -") == true
+    }
 
     var commands: [ProcessCommand] { recording.commands }
 
     func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome {
         let outcome = try await recording.run(command, onLine: onLine)
+        if Self.isCopy(command), let onCopy = onCopy.withLock({ $0 }) {
+            try await onCopy(copies.withLock { $0 += 1; return $0 })
+        }
         let fileManager = FileManager.default
-        if command.executable == "/bin/sh", let script = command.arguments.last, script.contains("/usr/bin/tar -xf - --no-same-owner -C "),
-            let staging = script.components(separatedBy: " -C ").last,
+        if Self.isCopy(command), let script = command.arguments.last,
+            let staging = script.components(separatedBy: " -C ").last?.components(separatedBy: ";").first,
             let name = script.components(separatedBy: " -cf - ").last?.components(separatedBy: "'").first
         {
             let root = staging + "/" + name
@@ -153,7 +163,7 @@ final class FetchingRunner: ProcessRunner {
         #expect(base.uploads.contains("Demo.ipa") && base.uploads.contains("Demo-dSYMs.zip") && base.uploads.contains("full-log.txt"))
         // Copied out with tar over SSH, then the VM stopped before anything exported.
         let commands = setup.runner.commands
-        let fetches = commands.filter { $0.executable == "/bin/sh" && $0.arguments.last?.contains("tar -xf -") == true }
+        let fetches = commands.filter(FetchingRunner.isCopy)
         #expect(fetches.count == 4)
         let export = try #require(commands.firstIndex { $0.arguments.contains("-exportArchive") })
         #expect(commands[export].arguments.contains("-authenticationKeyID"))
@@ -230,6 +240,112 @@ final class FetchingRunner: ProcessRunner {
         #expect(result.failureReason?.contains("is a link to /Users/hangar/.hangar/machine-token, outside it") == true)
         #expect(!setup.runner.commands.contains { $0.arguments.contains("-exportArchive") })
         #expect(setup.connection.base.result == result)
+    }
+
+    // MARK: Lost connections during the copy
+
+    /// A look for `path`'s item in the guest.
+    static func isLook(_ command: ProcessCommand, for suffix: String) -> Bool {
+        command.executable == "/usr/bin/ssh" && command.arguments.last?.hasPrefix("test -e ") == true
+            && command.arguments.last?.hasSuffix(suffix) == true
+    }
+
+    /// The archive is finished by now: one lost connection, whichever of the copy's eight it is, must not lose it. An
+    /// item that could not be looked for is not one the guest does not have.
+    @Test func aConnectionLostWhileTheArchiveIsCopiedOutIsMadeAgain() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        let lost = Mutex<Set<String>>([])
+        setup.runner.recording.script({ command in
+            let kind: String? =
+                if Self.isLook(command, for: ".xcarchive") { "look for the archive" }
+                else if Self.isLook(command, for: ".txt") { "look for the log" }
+                else if FetchingRunner.isCopy(command), command.arguments[1].contains("Demo.xcarchive") { "copy of the archive" }
+                else { nil }
+            guard let kind else { return false }
+            return lost.withLock { $0.insert(kind).inserted }
+        }, lines: [VMJobRunnerTests.bannerTimeout], exitCode: 255)
+        let result = await setup.jobRunner(clock: SteppedClock { _ in }).run(
+            Self.archive(), cancelled: { false }, stopReason: { nil })
+
+        #expect(result.status == .succeeded, "\(result)")
+        #expect(lost.withLock { $0.count } == 3)
+        #expect(setup.connection.base.uploads.contains("Demo.ipa") && setup.connection.base.uploads.contains("full-log.txt"))
+        // Each try unpacks into a staging directory of its own.
+        let copies = setup.runner.commands.filter(FetchingRunner.isCopy).compactMap { $0.arguments.last }
+        #expect(copies.count == 5 && Set(copies).count == 5)
+    }
+
+    /// Only the time the VM was out of reach counts, not that of the long copy that then went through.
+    @Test func aLongCopyAfterALostConnectionLeavesTheOtherItemsTheirTries() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        let clock = SteppedClock { _ in }
+        setup.runner.onCopy.withLock { $0 = { copy in if copy == 2 { try await clock.sleep(for: .seconds(600)) } } }
+        let lost = Mutex((archive: false, log: false))
+        setup.runner.recording.script({ command in
+            lost.withLock { lost in
+                if FetchingRunner.isCopy(command), !lost.archive { lost.archive = true; return true }
+                if Self.isLook(command, for: ".txt"), !lost.log { lost.log = true; return true }
+                return false
+            }
+        }, lines: [], exitCode: 255)
+        let result = await setup.jobRunner(clock: clock).run(Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.status == .succeeded, "\(result)")
+    }
+
+    @Test func anArchiveThatStaysOutOfReachFailsTheJobAfterABoundedTime() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        setup.runner.recording.script(FetchingRunner.isCopy, lines: [VMJobRunnerTests.bannerTimeout], exitCode: 255)
+        let result = await setup.jobRunner(clock: SteppedClock { _ in }).run(
+            Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.failureReason == "could not copy the archive out of the build VM on test-mac: copy Demo.xcarchive out of the VM: "
+            + "ssh could not reach the VM or the command was killed: \(VMJobRunnerTests.bannerTimeout) (tried again for 90 s)")
+        #expect(!setup.runner.commands.contains { $0.arguments.contains("-exportArchive") })
+    }
+
+    /// The guest's tar ran and said no: asking again would only hide why.
+    @Test func aCopyThatFailsInTheGuestIsFinalAtOnce() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        setup.runner.recording.script(FetchingRunner.isCopy, lines: ["tar: Permission denied"], exitCode: 1)
+        let result = await setup.jobRunner(clock: SteppedClock { _ in }).run(
+            Self.archive(), cancelled: { false }, stopReason: { nil })
+        #expect(result.failureReason == "could not copy the archive out of the build VM on test-mac: copy Demo.xcarchive out of the VM: "
+            + "exited with status 1: tar: Permission denied")
+        #expect(setup.runner.commands.filter(FetchingRunner.isCopy).count == 1)
+    }
+
+    @Test func aJobCancelledWhileItsArchiveIsOutOfReachEndsAsCancelled() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        let copies = Mutex(0)
+        setup.runner.recording.script({ command in
+            guard FetchingRunner.isCopy(command) else { return false }
+            copies.withLock { $0 += 1 }
+            return true
+        }, lines: [], exitCode: 255)
+        let result = await setup.jobRunner(clock: SteppedClock { _ in }).run(
+            Self.archive(), cancelled: { copies.withLock { $0 } >= 2 }, stopReason: { "stopped" })
+        #expect(result == JobResult(status: .cancelled, failureReason: "stopped"))
+        // No connection is made after the cancel.
+        #expect(copies.withLock { $0 } == 2)
+        #expect(setup.engine.machines.first?.calls.last == .stop)
+    }
+
+    /// A big archive takes minutes, all the more when it starts again: a cancel does not wait for it.
+    @Test func aCancelStopsACopyThatIsRunning() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        setup.runner.recording.scriptHang(FetchingRunner.isCopy)
+        var jobRunner = setup.jobRunner()
+        jobRunner.copyCancelPoll = .milliseconds(5)
+        let runner = setup.runner
+        let result = await jobRunner.run(
+            Self.archive(), cancelled: { runner.commands.contains(where: FetchingRunner.isCopy) }, stopReason: { "stopped" })
+        #expect(result == JobResult(status: .cancelled, failureReason: "stopped"))
+        #expect(setup.engine.machines.first?.calls.last == .stop)
     }
 
     @Test func handedOffPathsThatAreNotAnArchivesAreRefused() async throws {
@@ -425,6 +541,42 @@ final class FetchingRunner: ProcessRunner {
         let root = NSTemporaryDirectory() + "hangar-copy-" + UUID().uuidString + "/Demo.xcarchive"
         try FileManager.default.createDirectory(atPath: root + "/Products/Applications/Demo.app/Frameworks/K.framework/Versions/A", withIntermediateDirectories: true)
         return root
+    }
+
+    /// Runs `fetch`'s commands for real, with `ssh` replaced by a script.
+    private struct StubbedSSH: ProcessRunner {
+        let stub: String
+        func run(_ command: ProcessCommand, onLine: @escaping @Sendable (String) -> Void) async throws -> ProcessOutcome {
+            var command = command
+            command.executable = command.executable == "/usr/bin/ssh" ? stub : command.executable
+            command.arguments = command.arguments.map { $0.replacingOccurrences(of: "/usr/bin/ssh", with: stub) }
+            return try await LiveProcessRunner().run(command, onLine: onLine)
+        }
+    }
+
+    /// A connection that breaks in the middle of a file makes the local tar fail as well, with its own status; one
+    /// that breaks between two files leaves tar content. Neither may hide the lost connection, or pass as a copy.
+    @Test(arguments: [512, 300_000])
+    func aCopyThatBreaksMidwayIsALostConnectionAndLeavesNothing(bytes: Int) async throws {
+        let guest = try Self.root()
+        let folder = (guest as NSString).deletingLastPathComponent
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        try Data(repeating: 7, count: 1_000_000).write(to: URL(fileURLWithPath: guest + "/Products/Applications/Demo.app/Demo"))
+        let stub = folder + "/ssh"
+        try """
+            #!/bin/bash
+            case "${@: -1}" in test*) exit 0;; esac
+            /bin/bash -c "${@: -1}" | /usr/bin/head -c \(bytes)
+            exit 255
+            """.write(toFile: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub)
+        let ssh = GuestSSH(runner: StubbedSSH(stub: stub), privateKey: "/k", hostKeys: .pinned(knownHosts: "/kh"))
+        let host = folder + "/host"
+        let error = await #expect(throws: GuestCommandError.self) {
+            _ = try await ssh.fetch(user: "builder", host: "vm", remotePath: guest, to: host + "/Demo.xcarchive")
+        }
+        #expect(error?.exitCode == 255)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: host) == [])
     }
 
     @Test func linksInsideTheCopyAreFine() throws {

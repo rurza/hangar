@@ -109,6 +109,9 @@ public struct GuestSSH: Sendable {
     /// returns false when the guest has no such path. What arrives is the guest's, so it is unpacked into a staging
     /// directory first (bsdtar refuses absolute and `..` paths by default) and checked by `GuestCopy.check` before it
     /// is moved into place: no link may point outside it and nothing but files, directories and links may be in it.
+    ///
+    /// May run twice: each run looks again, has a staging directory of its own, and changes `localPath` only once the
+    /// copy is complete. A lost connection always throws a `GuestCommandError` with status 255.
     public func fetch(user: String, host: String, remotePath: String, to localPath: String) async throws -> Bool {
         let exists = try await run(user: user, host: host, "test -e \(Self.quote(remotePath))")
         if exists.exitCode == 1 { return false }
@@ -123,9 +126,13 @@ public struct GuestSSH: Sendable {
         let remoteParent = (remotePath as NSString).deletingLastPathComponent
         let ssh = (["/usr/bin/ssh"] + options() + ["\(user)@\(host)", "--"]).map(Self.quote).joined(separator: " ")
         let remote = "tar -C \(Self.quote(remoteParent)) -cf - \(Self.quote(name))"
-        let script = "set -o pipefail; \(ssh) \(Self.quote(remote)) | /usr/bin/tar -xf - --no-same-owner -C \(Self.quote(staging))"
+        // ssh's status first: a connection that breaks inside a file fails the local tar too, and `pipefail` would
+        // report only tar's 1. One that breaks between two files leaves tar content, so tar's 0 alone proves nothing.
+        // `PIPESTATUS` is bash's.
+        let script = "\(ssh) \(Self.quote(remote)) | /usr/bin/tar -xf - --no-same-owner -C \(Self.quote(staging)); "
+            + "status=(\"${PIPESTATUS[@]}\"); [ \"${status[0]}\" -eq 0 ] || exit \"${status[0]}\"; exit \"${status[1]}\""
         let outcome = try await runner.run(
-            ProcessCommand(executable: "/bin/sh", arguments: ["-c", script], environment: environment), onLine: { _ in })
+            ProcessCommand(executable: "/bin/bash", arguments: ["-c", script], environment: environment), onLine: { _ in })
         guard outcome.exitCode == 0 else {
             throw GuestCommandError(what: "copy \(name) out of the VM", exitCode: outcome.exitCode, output: outcome.output)
         }
