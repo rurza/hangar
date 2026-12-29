@@ -16,6 +16,14 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
         case addBuild(buildID: String, groupID: String)
         case setWhatToTest(buildID: String, locale: String, text: String)
         case submitForBetaReview(buildID: String)
+        case isSubmittedForBetaReview(buildID: String)
+    }
+
+    /// What happens to a request about a group, What to Test or the review.
+    enum Failure {
+        case refusal(any Error & Sendable)
+        /// App Store Connect does what was asked, but its answer never arrives.
+        case lostAnswer
     }
 
     private struct State {
@@ -23,6 +31,8 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
         var pollErrors: [any Error & Sendable]
         var calls: [Call] = []
         var unseenBuildRefusals: Int
+        var failures: [Failure?]
+        var isSubmitted = false
     }
 
     private let state: Mutex<State>
@@ -31,13 +41,15 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
     private let reviewError: ASCError?
     private let uploads: [ASCBuildUpload]
 
-    /// The first polls throw `pollErrors`, in order, before `polls` are answered.
+    /// The first polls throw `pollErrors`, in order, before `polls` are answered. The first requests after them meet
+    /// `failures`, in order (nil: answered).
     init(
         polls: [[ASCBuild]], pollErrors: [any Error & Sendable] = [], groups: [ASCBetaGroup] = [],
         addBuildError: ASCError? = nil, reviewError: ASCError? = nil, uploads: [ASCBuildUpload] = [],
-        unseenBuildRefusals: Int = 0
+        unseenBuildRefusals: Int = 0, failures: [Failure?] = []
     ) {
-        state = Mutex(State(polls: polls, pollErrors: pollErrors, unseenBuildRefusals: unseenBuildRefusals))
+        state = Mutex(State(
+            polls: polls, pollErrors: pollErrors, unseenBuildRefusals: unseenBuildRefusals, failures: failures))
         self.uploads = uploads
         self.groups = groups
         self.addBuildError = addBuildError
@@ -71,6 +83,7 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
 
     func betaGroups(appID: String) async throws -> [ASCBetaGroup] {
         state.withLock { $0.calls.append(.betaGroups) }
+        try failNext()
         return groups
     }
 
@@ -88,8 +101,26 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
     }
 
     func submitForBetaReview(buildID: String) async throws {
+        state.withLock {
+            if case .lostAnswer?? = $0.failures.first { $0.isSubmitted = true }
+        }
         try record(.submitForBetaReview(buildID: buildID), about: buildID)
         if let reviewError { throw reviewError }
+    }
+
+    func isSubmittedForBetaReview(buildID: String) async throws -> Bool {
+        state.withLock {
+            $0.calls.append(.isSubmittedForBetaReview(buildID: buildID))
+            return $0.isSubmitted
+        }
+    }
+
+    private func failNext() throws {
+        switch state.withLock({ $0.failures.isEmpty ? nil : $0.failures.removeFirst() }) {
+        case .refusal(let error): throw error
+        case .lostAnswer: throw URLError(.networkConnectionLost)
+        case nil: break
+        }
     }
 
     /// Records a call about a build, refused as "no such build" while `unseenBuildRefusals` lasts.
@@ -101,6 +132,7 @@ private final class FakeAppStoreConnect: AppStoreConnectClient {
             return true
         }
         if unseen { throw Self.unseenBuild(buildID) }
+        try failNext()
     }
 }
 
@@ -207,6 +239,71 @@ private final class StageLog: Sendable {
         let client = FakeAppStoreConnect(polls: [[build("b1", "VALID")]], pollErrors: [ASCError.http(status: 403, body: "")])
         let result = await fixture.run(TestFlightSettings(), fixture.context(client: client))
         #expect(throws: ASCError.http(status: 403, body: "")) { try result.get() }
+    }
+
+    // MARK: A refused key and lost answers after the upload
+
+    static let refusedKey = ASCError.http(status: 401, body: #"{"errors":[{"status":"401","code":"NOT_AUTHORIZED","detail":"Provide a properly configured and signed bearer token"}]}"#)
+    static let refusedKeyReason =
+        "App Store Connect refused Hangar's key (HTTP 401), even after it was asked again: check the key in Settings › App Store Connect. The build is already uploaded."
+
+    /// App Store Connect now and then refuses a key that works before and after.
+    @Test func aKeyRefusedOnceWhileProcessingIsAskedAgain() async throws {
+        let fixture = try Fixture()
+        let client = FakeAppStoreConnect(
+            polls: [[build("b1", "VALID")]], pollErrors: [Self.refusedKey])
+        let output = try await fixture.run(TestFlightSettings(), fixture.context(client: client)).get()
+        #expect(output.summary == "Build 311 (iOS) is VALID in TestFlight; groups: none")
+        #expect(output.warnings.isEmpty)
+        #expect(fixture.runner.commands.count == 1, "uploaded once")
+    }
+
+    @Test func aKeyThatStaysRefusedWhileProcessingFailsWithTheReasonAfterABoundedTime() async throws {
+        let fixture = try Fixture()
+        let client = FakeAppStoreConnect(polls: [], pollErrors: Array(repeating: Self.refusedKey, count: 100))
+        let reported = StageLog()
+        let result = await fixture.run(TestFlightSettings(), fixture.context(client: client, reportStages: reported.append))
+        let error = #expect(throws: TestFlightError.self) { try result.get() }
+        #expect(error?.description == Self.refusedKeyReason)
+        // 5, 15 and 30 s.
+        #expect(client.pollCount == 4 && fixture.slept == .seconds(50))
+        #expect(reported.all.last?.first { $0.name == "Processing" } == StepStage(name: "Processing", status: .failed, detail: Self.refusedKeyReason))
+    }
+
+    /// Every request after processing meets a 401, a 503 and a lost answer in turn, and all of it still happens.
+    @Test func theStepsAfterProcessingAreAskedAgain() async throws {
+        let fixture = try Fixture()
+        try fixture.writeWhatToTest("WhatToTest.en-US.txt", "Try it")
+        let failures: [FakeAppStoreConnect.Failure?] = [
+            .refusal(Self.refusedKey), .refusal(ASCError.http(status: 503, body: "")), .lostAnswer, nil,
+        ]
+        let client = FakeAppStoreConnect(
+            polls: [[build("b1", "VALID")]], groups: [ASCBetaGroup(id: "g1", name: "Website", isInternal: false)],
+            failures: failures + failures + failures + failures)
+        var settings = TestFlightSettings()
+        settings.groups = ["Website"]
+        settings.submitForExternalReview = true
+        let output = try await fixture.run(settings, fixture.context(client: client)).get()
+        #expect(output.stages?.map(\.status) == [.succeeded, .succeeded, .succeeded, .succeeded, .succeeded], "\(output)")
+        #expect(output.warnings.isEmpty)
+        // The review whose answer was lost was submitted: it is found, not submitted a second time.
+        #expect(client.calls.filter { $0 == .submitForBetaReview(buildID: "b1") }.count == 3)
+        #expect(client.calls.last == .isSubmittedForBetaReview(buildID: "b1"))
+    }
+
+    /// The build is in TestFlight by now, so the job still succeeds; the wait is one for the whole run, not one per step.
+    @Test func aKeyThatStaysRefusedAfterProcessingIsAWarningWithTheReason() async throws {
+        let fixture = try Fixture()
+        let client = FakeAppStoreConnect(
+            polls: [[build("b1", "VALID")]], failures: Array(repeating: .refusal(Self.refusedKey), count: 100))
+        var settings = TestFlightSettings()
+        settings.groups = ["Website"]
+        settings.submitForExternalReview = true
+        let output = try await fixture.run(settings, fixture.context(client: client)).get()
+        #expect(output.warnings == [
+            "Groups: could not list the TestFlight groups: \(Self.refusedKeyReason)", "Beta review: \(Self.refusedKeyReason)",
+        ])
+        #expect(fixture.slept == .seconds(50))
     }
 
     @Test func failedProcessingThrows() async throws {
@@ -325,6 +422,8 @@ private final class StageLog: Sendable {
         #expect(output.stages?.map(\.name) == ["Upload", "Processing", "Groups", "What to Test", "Beta review"])
         #expect(output.stages?.map(\.status) == [.succeeded, .succeeded, .warning, .succeeded, .warning])
         #expect(output.outputs["testflight.buildID"] == "b1")
+        // A refusal is final at once.
+        #expect(fixture.slept == .zero)
         // Progress went out as it happened: the upload was reported running before anything else finished.
         #expect(reported.all.first?.first == StepStage(name: "Upload", status: .running))
         #expect(reported.all.last == output.stages)

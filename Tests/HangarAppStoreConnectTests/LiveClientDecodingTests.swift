@@ -277,6 +277,32 @@ struct LiveClientDecodingTests {
         #expect(tokens[1] != tokens[2])
     }
 
+    /// App Store Connect refuses a good key now and then; whoever asks again must not send the token it refused.
+    @Test func aRefusedTokenIsNotSentAgain() async throws {
+        let transport = StubTransport(responses: [
+            StubTransport.Response(status: 401, body: "{}"), StubTransport.Response(body: "{\"data\":[]}"),
+            StubTransport.Response(body: "{\"data\":[]}"),
+        ])
+        let client = makeClient(transport)
+        await #expect(throws: ASCError.http(status: 401, body: "{}")) { try await client.betaGroups(appID: "a") }
+        // The client itself asks once: how long to insist is the caller's to say.
+        #expect(transport.requests.count == 1)
+        _ = try await client.betaGroups(appID: "a")
+        _ = try await client.betaGroups(appID: "a")
+        let tokens = transport.requests.compactMap { $0.value(forHTTPHeaderField: "Authorization") }
+        #expect(tokens[0] != tokens[1])
+        #expect(tokens[1] == tokens[2])
+    }
+
+    @Test(arguments: [("{\"data\":[]}", false), ("{\"data\":[{\"type\":\"betaAppReviewSubmissions\",\"id\":\"b1\"}]}", true)])
+    func isSubmittedForBetaReviewLooksForTheBuildsSubmission(body: String, submitted: Bool) async throws {
+        let transport = StubTransport(responses: [StubTransport.Response(body: body)])
+        #expect(try await makeClient(transport).isSubmittedForBetaReview(buildID: "b1") == submitted)
+        let request = try #require(transport.requests.first)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/betaAppReviewSubmissions" && request.url?.query() == "filter%5Bbuild%5D=b1")
+    }
+
     @Test func repeatedNextLinkThrowsInsteadOfLooping() async throws {
         let page = "{\"data\":[],\"links\":{\"next\":\"https://api.appstoreconnect.apple.com/v1/betaGroups?cursor=A\"}}"
         let transport = StubTransport(responses: Array(repeating: StubTransport.Response(body: page), count: 5))

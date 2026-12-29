@@ -28,6 +28,9 @@ public protocol AppStoreConnectClient: Sendable {
     /// Creates the localization, or updates the existing one for `locale`.
     func setWhatToTest(buildID: String, locale: String, text: String) async throws
     func submitForBetaReview(buildID: String) async throws
+    /// Whether the build has a beta review submission, whatever became of it (`GET /v1/betaAppReviewSubmissions`,
+    /// read-only): tells whether a `submitForBetaReview` whose answer was lost went through.
+    func isSubmittedForBetaReview(buildID: String) async throws -> Bool
     /// The app's TestFlight test information per locale (`GET /v1/apps/{id}/betaAppLocalizations`, read-only).
     func betaAppLocalizations(appID: String) async throws -> [ASCBetaAppLocalization]
     /// Creates a signing certificate from a PEM certificate signing request (`POST /v1/certificates`). Only the
@@ -61,6 +64,10 @@ public protocol AppStoreConnectClient: Sendable {
 extension AppStoreConnectClient {
     /// Clients that cannot list uploads have none to say.
     public func buildUploads(appID: String, version: String) async throws -> [ASCBuildUpload] { [] }
+
+    public func isSubmittedForBetaReview(buildID: String) async throws -> Bool {
+        throw ASCError.decoding("beta review submissions are not available from this client")
+    }
 
     /// Clients that cannot create certificates say so.
     public func createCertificate(type: ASCCertificateType, csrPEM: String) async throws -> ASCCertificate {

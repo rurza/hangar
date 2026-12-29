@@ -124,17 +124,11 @@ public actor DevelopmentProfileService {
     static let retryDelays: [Duration] = [.seconds(5), .seconds(15)]
 
     /// Whether App Store Connect did not answer `error`'s request (no connection, a timeout, a 5xx), so that asking
-    /// again may work; a refusal (another 4xx than `isRefusedKey`'s) or an answer Hangar cannot read will not.
+    /// again may work; a refusal (another 4xx than `ASCError.isRefusedKey`'s, which is asked again too) or an answer Hangar
+    /// cannot read will not.
     static func isUnanswered(_ error: any Error) -> Bool {
         if case ASCError.http(let status, _) = error { return status >= 500 }
         return (error as NSError).domain == NSURLErrorDomain
-    }
-
-    /// Whether App Store Connect refused the key itself (HTTP 401). It sometimes does so once to a key that works
-    /// before and after, so this is asked again too; each try has a new client, and so a newly signed token.
-    static func isRefusedKey(_ error: any Error) -> Bool {
-        if case ASCError.http(status: 401, _) = error { return true }
-        return false
     }
 
     private func lookUp(app: App, platform: Platform, useServerIdentity: Bool, listed: [String]?) async -> JobProvisioning {
@@ -146,7 +140,7 @@ public actor DevelopmentProfileService {
                 (result, keyMayCome) = try await profiles(
                     app: app, platform: platform, useServerIdentity: useServerIdentity, listed: listed)
             } catch {
-                let refused = Self.isRefusedKey(error)
+                let refused = ASCError.isRefusedKey(error)
                 let reason = refused ? Self.reason(error) : "App Store Connect could not be asked: \(Self.reason(error))"
                 result = JobProvisioning(
                     missing: [MissingProfile(bundleID: app.name, reason: reason)],
@@ -284,7 +278,7 @@ public actor DevelopmentProfileService {
                 logger.notice("\(note)", metadata: ["app": "\(app.slug)"])
                 result.notes.append(note)
                 result.profiles.append(Self.jobProfile(created, bundleID: bundleID.identifier))
-            } catch where Self.isRefusedKey(error) {
+            } catch where ASCError.isRefusedKey(error) {
                 result.appStoreConnectRefusedKey = true
                 result.appStoreConnectUnreachable = true
                 result.missing.append(MissingProfile(bundleID: bundleID.identifier, reason: Self.refusedKeyReason))
@@ -314,7 +308,7 @@ public actor DevelopmentProfileService {
 
     private static func reason(_ error: any Error) -> String {
         switch error {
-        case _ where isRefusedKey(error): return refusedKeyReason
+        case _ where ASCError.isRefusedKey(error): return refusedKeyReason
         case ASCError.http(let status, let body):
             let detail = body.split(separator: "\n").first.map { String($0.prefix(200)) } ?? ""
             return detail.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(detail)"

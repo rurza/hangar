@@ -124,6 +124,14 @@ public enum ASCError: Error, Equatable, CustomStringConvertible {
 }
 
 extension ASCError {
+    /// Whether App Store Connect refused the key itself (HTTP 401). It sometimes does so once to a key that works
+    /// before and after, so the caller may ask again, with a newly signed token (`LiveAppStoreConnectClient` never
+    /// sends a refused one again). Nothing was read or written.
+    public static func isRefusedKey(_ error: any Error) -> Bool {
+        if case ASCError.http(status: 401, _) = error { return true }
+        return false
+    }
+
     /// What App Store Connect said when it refused a request: the `detail` (else `title`) of each entry of its
     /// JSON:API `errors`, joined; nil for any other error or a body that is not such a list.
     public var refusalDetail: String? {

@@ -178,6 +178,12 @@ public final class LiveAppStoreConnectClient: AppStoreConnectClient {
         _ = try await request("POST", url: try url(path: "/v1/betaAppReviewSubmissions"), body: body)
     }
 
+    public func isSubmittedForBetaReview(buildID: String) async throws -> Bool {
+        let query = [URLQueryItem(name: "filter[build]", value: buildID)]
+        let url = try url(path: "/v1/betaAppReviewSubmissions", query: query)
+        return try decode(Wire.Resources.self, from: try await request("GET", url: url, body: nil)).data.isEmpty == false
+    }
+
     public func betaAppLocalizations(appID: String) async throws -> [ASCBetaAppLocalization] {
         guard appID.allSatisfy(\.isNumber), !appID.isEmpty else { return [] }
         let query = [URLQueryItem(name: "limit", value: "200"), URLQueryItem(name: "fields[betaAppLocalizations]", value: "locale,description")]
@@ -363,16 +369,22 @@ public final class LiveAppStoreConnectClient: AppStoreConnectClient {
         return result
     }
 
+    /// Sends one request, once: whether and how long to ask again is the caller's to say. After a 401 the token is
+    /// forgotten, so that the next request is signed anew.
     private func request(_ method: String, url: URL, body: JSONNode?) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.setValue("Bearer \(try bearerToken())", forHTTPHeaderField: "Authorization")
+        let token = try bearerToken()
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         if let body {
             request.httpBody = try JSONEncoder().encode(body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await transport.send(request)
         guard (200..<300).contains(response.statusCode) else {
+            if response.statusCode == 401 {
+                cache.withLock { cached in if cached?.token == token { cached = nil } }
+            }
             throw ASCError.http(status: response.statusCode, body: String(decoding: data, as: UTF8.self))
         }
         return data

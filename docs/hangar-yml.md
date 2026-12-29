@@ -159,6 +159,8 @@ An entry is either a bare name (`- testflight`) or a one-key map (`- testflight:
 
 While it waits, a build App Store Connect does not list yet counts as processing. An upload App Store Connect refused (an ITMS error, which it also emails) never becomes a build: Hangar reads the upload's state and fails the step with App Store Connect's reasons, instead of waiting out the timeout.
 
+A request after the upload that App Store Connect refuses the key for (HTTP 401) is asked again up to three times, within about a minute, and so is one about groups, What to Test or the review that it does not answer. A key that stays refused fails the step while the build is processing, and is a warning after that; the build is uploaded either way, and is never uploaded twice.
+
 ## Defining the workflow in Hangar instead
 
 An app does not need a committed `.hangar.yml`. Its workflow file can be stored in Hangar instead, in the same format, with `hangar workflows <app> --set <file.yml>` (or `PUT /apps/{id}/workflow-file`). The file is validated when you store it and again whenever a build uses it. While an app has a stored file, deploys and `hangar workflows` use it and ignore the repository's `.hangar.yml`; the commit is still resolved and recorded as usual. `hangar workflows <app> --clear` removes it, and the repository's `.hangar.yml` is required again. Stored files are limited to 64 KB. Hangar never writes to your repository, so to move a stored workflow into the repo, copy its YAML to `.hangar.yml` and clear the stored one.
